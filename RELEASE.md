@@ -11,8 +11,8 @@ pause still kept 0.3 s or more, and every splice was a hard sample cut.
   filler cuts (`editing.word_span_cut`: inside the neighbours, extended into the measured-quiet part of the gaps), so a
   removed filler "like" or false start never clips a neighbour and the pause around it closes to the same beat. Word
   alignment is only an estimate in connected speech (a removed "like" kept its "-ke"; a tag "right?" aligned 0.15 s late
-  kept "ri-"), so each edge follows the word's unbroken sound to its real onset/offset and then the quietest 10 ms dip
-  within 80 ms, never past a neighbour's middle. The answer lists them as `word_cuts`; the apply_cuts report adds
+  kept "ri-"), so each edge follows the word's unbroken sound to its real onset/offset and then the nearest quiet 10 ms
+  frame on the 300-8000 Hz band (so a neighbour's sibilant "s" counts as sound) within 80 ms, never past a neighbour's middle. The answer lists them as `word_cuts`; the apply_cuts report adds
   `removed_words_still_heard` (a removed word the re-transcribed edit still hears at its splice: a leftover fragment).
 - **Sound check.** A cut's speech-like sound outside aligned words is allowed up to the aligned length of the words the
   cut removes (a misaligned first word's own sound is not untranscribed speech); everything else is as before. This is how Clips' tightening pass (Company Claude Opus) and the agent remove what

@@ -428,8 +428,8 @@ def word_span_cut(words, i, j, duration, env=None, level=None, elevel=None):
         # onset/offset (never past the neighbour's aligned edge), then look for the dip there.
         s0 = _audible_run(env, elevel, first["start"], (prev_end + NEIGHBOUR_MARGIN_S) if i else 0.0, -1)
         e0 = _audible_run(env, elevel, last["end"], (next_start - NEIGHBOUR_MARGIN_S) if j + 1 < len(words) else duration, 1)
-        lo = _valley(env, level, max(prev_mid, s0 - VALLEY_OUT_S), min(s0 + VALLEY_IN_S, last["end"]))
-        hi = _valley(env, level, max(e0 - VALLEY_IN_S, first["start"]), min(next_mid, e0 + VALLEY_OUT_S))
+        lo = _valley(env, elevel, max(prev_mid, s0 - VALLEY_OUT_S), min(s0 + VALLEY_IN_S, last["end"]), s0)
+        hi = _valley(env, elevel, max(e0 - VALLEY_IN_S, first["start"]), min(next_mid, e0 + VALLEY_OUT_S), e0)
         if lo is None and s0 < first["start"] - 0.02:
             lo = s0
         if hi is None and e0 > last["end"] + 0.02:
@@ -460,7 +460,6 @@ def _beat_edge(env, elevel, t, toward, step):
 
 VALLEY_OUT_S = 0.08   # how far outside a removed word's aligned edge its real edge may lie
 VALLEY_IN_S = 0.05    # and how far inside
-VALLEY_DROP_DB = 25.0  # a dip counts as a word boundary only this far below the speech level
 
 
 def _audible_run(env, elevel, t, limit, step, bridge_s=0.0):
@@ -482,17 +481,16 @@ def _audible_run(env, elevel, t, limit, step, bridge_s=0.0):
     return edge
 
 
-def _valley(env, level, a, b):
-    """Centre of the quietest voice-band 10 ms frame in [a, b], or None when no frame there is a real dip."""
-    if level is None or b - a < env["frame_s"]:
+def _valley(env, elevel, a, b, prefer):
+    """Centre of the quiet 10 ms frame in [a, b] nearest to `prefer` (the word's edge), or None when none is quiet.
+    Quiet = below the word-edge threshold on the 300-8000 Hz band, so a sibilant ("it's") is sound, not a dip: the cut
+    lands in the dip next to the word, not in the gap inside a neighbour (between its "t" and its "s")."""
+    if elevel is None or b - a < env["frame_s"]:
         return None
-    fs, db = env["frame_s"], _band(env)
-    frames = [(db[k], abs((k + 0.5) * fs - (a + b) / 2), k) for k in range(max(0, int(a / fs)), min(len(db), int(math.ceil(b / fs))))
-              if a <= (k + 0.5) * fs <= b]
-    if not frames:
-        return None
-    low, _, k = min(frames)
-    return (k + 0.5) * fs if low <= max(level - VALLEY_DROP_DB, noise_floor(env) + NOISE_MARGIN_DB) else None
+    fs, db, thr = env["frame_s"], _band(env, broadband=True), _edge_threshold(env, elevel)
+    quiet = [(abs((k + 0.5) * fs - prefer), k) for k in range(max(0, int(a / fs)), min(len(db), int(math.ceil(b / fs))))
+             if a <= (k + 0.5) * fs <= b and db[k] <= thr]
+    return (min(quiet)[1] + 0.5) * fs if quiet else None
 
 
 def removed_still_heard(word_cuts, words, kept, blocks, edited_words, window_s=0.45):
