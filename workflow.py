@@ -705,6 +705,44 @@ def _ctc(ctx, value, source, metadata):
     return {"characters": len(data.get("characters", [])), "greedy_text": data.get("greedy_text", "")[:500]}
 
 
+DECLICK_MS = 5.0  # wizard-os#1078: a short ramp on each side of a splice removes the click of a hard sample cut
+
+
+def declick(wav_path, segments, ramp_ms=DECLICK_MS):
+    """Fade the last ramp_ms of the span before every splice out and the first ramp_ms after it in (linear), in place.
+    A splice is where two kept spans meet that were not adjacent in the source. The ramp is capped at a third of either
+    span. Sample count, format and all other samples stay exactly as assembled. Returns one row per splice."""
+    import array
+    with wave.open(str(wav_path), "rb") as r:
+        params, ch, rate = r.getparams(), r.getnchannels(), r.getframerate()
+        data = array.array("h", r.readframes(r.getnframes()))
+    if sys.byteorder != "little":
+        data.byteswap()
+    rows = []
+    for a, b in zip(segments, segments[1:]):
+        if int(a["end_sample"]) == int(b["start_sample"]):
+            continue  # contiguous in the source: no splice, nothing to smooth
+        at = int(b["output_start_sample"])
+        n = min(int(rate * ramp_ms / 1000), (int(a["output_end_sample"]) - int(a["output_start_sample"])) // 3,
+                (int(b["output_end_sample"]) - int(b["output_start_sample"])) // 3)
+        if n < 2:
+            continue
+        for k in range(n):
+            out_gain, in_gain = (n - 1 - k) / n, (k + 1) / n
+            for c in range(ch):
+                i = (at - n + k) * ch + c
+                data[i] = int(round(data[i] * out_gain))
+                j = (at + k) * ch + c
+                data[j] = int(round(data[j] * in_gain))
+        rows.append({"output_sample": at, "output_s": round(at / rate, 6), "ramp_samples": n})
+    if sys.byteorder != "little":
+        data.byteswap()
+    with wave.open(str(wav_path), "wb") as w:
+        w.setparams(params)
+        w.writeframes(data.tobytes())
+    return rows
+
+
 def _pcm_assemble(ctx, value, source, metadata):
     job, _ = ctx.lookup(value["audio_job"], {"source-audio"})
     s = job["result"]["summary"]
@@ -718,6 +756,10 @@ def _pcm_assemble(ctx, value, source, metadata):
     with wave.open(str(ctx.root / "edited.wav")) as edited:
         if edited.getnframes() != mapped["samples"]:
             raise Rejected("Assembled PCM does not match sample ledger")
+    ramps = declick(ctx.root / "edited.wav", mapped["segments"])
+    ctx.write("declick.json", {"ramp_ms": DECLICK_MS, "splices": ramps,
+                               "basis": "Linear fade-out/fade-in at every splice between two non-adjacent source spans; sample "
+                                        "count and every sample outside the ramps unchanged (wizard-os#1078)."})
     blocks = [{"id": f"segment-{i}", "source_start_s": seg["start_s"], "source_end_s": seg["end_s"]} for i, seg in enumerate(mapped["segments"])]
     ctx.write("blocks.json", {"blocks": blocks, "derived_from": "edit-map.json segments (sample-exact)"})
     return {"audio_job": value["audio_job"], "duration_s": mapped["duration"], "frames": mapped["frames"], "fps": mapped["fps"],
