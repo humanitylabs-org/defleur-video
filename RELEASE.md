@@ -11,8 +11,12 @@ pause still kept 0.3 s or more, and every splice was a hard sample cut.
   filler cuts (`editing.word_span_cut`: inside the neighbours, extended into the measured-quiet part of the gaps), so a
   removed filler "like" or false start never clips a neighbour and the pause around it closes to the same beat. Word
   alignment is only an estimate in connected speech (a removed "like" kept its "-ke"; a tag "right?" aligned 0.15 s late
-  kept "ri-"), so each edge follows the word's unbroken sound to its real onset/offset and then the nearest quiet 10 ms
-  frame on the 300-8000 Hz band (so a neighbour's sibilant "s" counts as sound) within 80 ms, never past a neighbour's middle. The answer lists them as `word_cuts`; the apply_cuts report adds
+  kept "ri-"; a false start aligned early put its cut inside the vowel of "think"), so each edge follows the word's
+  unbroken sound to its real onset/offset, then moves to the nearest gap frame (30 dB under speech on the 300-8000 Hz
+  band, so a neighbour's sibilant "s" counts as sound) within 80 ms, or between touching words to the nearest frame at
+  least 10 dB under speech within 60 ms, never past a neighbour's middle. A removal with no such point on either side is
+  not cut (`word_cuts_skipped`, "the word stays rather than clip a sound"). The report lists every cut edge that sits in
+  a sound (`cut_edges_in_sound`), hand-written ones included. The answer lists them as `word_cuts`; the apply_cuts report adds
   `removed_words_still_heard` (a removed word the re-transcribed edit still hears at its splice: a leftover fragment).
 - **Sound check.** A cut's speech-like sound outside aligned words is allowed up to the aligned length of the words the
   cut removes (a misaligned first word's own sound is not untranscribed speech); everything else is as before. This is how Clips' tightening pass (Company Claude Opus) and the agent remove what
@@ -23,7 +27,8 @@ pause still kept 0.3 s or more, and every splice was a hard sample cut.
   that started it already locked (a finished apply_cuts run from Clips) keeps that cut: the agent reports it and asks only
   about the motion plan.
 - Tests: `test_pause_over_035_s_is_shortened_to_a_beat_of_about_02_s`, `test_word_removals_are_placed_inside_neighbours_and_close_the_pause`,
-  `test_assembled_splices_get_a_short_declick_ramp`, `test_a_late_aligned_word_is_cut_from_its_real_onset_and_a_leftover_is_reported`.
+  `test_assembled_splices_get_a_short_declick_ramp`, `test_a_late_aligned_word_is_cut_from_its_real_onset_and_a_leftover_is_reported`,
+  `test_an_early_aligned_removal_never_cuts_into_the_neighbours_vowel`.
 
 # Release: 0.10.1 (a render worker with no free slot never stalls a Short)
 

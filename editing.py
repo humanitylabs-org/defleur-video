@@ -459,7 +459,10 @@ def _beat_edge(env, elevel, t, toward, step):
 
 
 VALLEY_OUT_S = 0.08   # how far outside a removed word's aligned edge its real edge may lie
-VALLEY_IN_S = 0.05    # and how far inside
+VALLEY_IN_S = 0.08    # and how far inside (an early-aligned word: its neighbour's vowel runs on past the aligned edge)
+GAP_EDGE_DB = 30.0    # a 10 ms frame this far below the speech level (300-8000 Hz band) is a gap between words
+CLEAN_EDGE_DB = 10.0  # a cut edge at least this far below it is a junction (consonant, closure), not inside a vowel
+JUNCTION_S = 0.06     # how far a cut between touching words may move off the aligned edge to reach such a frame
 
 
 def _audible_run(env, elevel, t, limit, step, bridge_s=0.0):
@@ -481,16 +484,46 @@ def _audible_run(env, elevel, t, limit, step, bridge_s=0.0):
     return edge
 
 
+def _gap_level(env, elevel):
+    db = sorted(_band(env, broadband=True))
+    floor = db[len(db) // 10] if db else -120.0
+    # Above room tone, but never within CLEAN_EDGE_DB of speech (a file with no pause has a "floor" made of speech).
+    return min(elevel - CLEAN_EDGE_DB, max(elevel - GAP_EDGE_DB, floor + NOISE_MARGIN_DB))
+
+
+def _clean_level(env, elevel):
+    return elevel - CLEAN_EDGE_DB
+
+
+def edge_in_sound(env, t, elevel=None, words=()):
+    """True when source time t lies in a 10 ms frame louder than a clean cut point: cutting there clips a sound."""
+    if env is None:
+        return False
+    if elevel is None:
+        elevel = speech_level(env, words, broadband=True)
+    if elevel is None:
+        return False
+    fs, db = env["frame_s"], _band(env, broadband=True)
+    k = min(len(db) - 1, max(0, int(t / fs)))
+    return db[k] > _clean_level(env, elevel)
+
+
 def _valley(env, elevel, a, b, prefer):
-    """Centre of the quiet 10 ms frame in [a, b] nearest to `prefer` (the word's edge), or None when none is quiet.
-    Quiet = below the word-edge threshold on the 300-8000 Hz band, so a sibilant ("it's") is sound, not a dip: the cut
-    lands in the dip next to the word, not in the gap inside a neighbour (between its "t" and its "s")."""
+    """Where to cut near a word edge in [a, b]: the gap frame nearest `prefer` (the word's edge), else the nearest
+    junction frame within JUNCTION_S, else None. Measured on the 300-8000 Hz band, so a sibilant ("it's") is sound, not a
+    gap: the cut lands next to the word, not inside a neighbour (between its "t" and its "s")."""
     if elevel is None or b - a < env["frame_s"]:
         return None
-    fs, db, thr = env["frame_s"], _band(env, broadband=True), _edge_threshold(env, elevel)
-    quiet = [(abs((k + 0.5) * fs - prefer), k) for k in range(max(0, int(a / fs)), min(len(db), int(math.ceil(b / fs))))
-             if a <= (k + 0.5) * fs <= b and db[k] <= thr]
-    return (min(quiet)[1] + 0.5) * fs if quiet else None
+    fs, db = env["frame_s"], _band(env, broadband=True)
+    frames = [k for k in range(max(0, int(a / fs)), min(len(db), int(math.ceil(b / fs)))) if a <= (k + 0.5) * fs <= b]
+    gap = [(abs((k + 0.5) * fs - prefer), k) for k in frames if db[k] <= _gap_level(env, elevel)]
+    if gap:  # a real gap between the words: the one nearest the word's edge
+        return (min(gap)[1] + 0.5) * fs
+    # Words that touch: move as little as possible, to the nearest frame clearly below speech (a consonant, a closure),
+    # within JUNCTION_S. Never the deepest dip further away: that is often inside a neighbour (between its "t" and "s").
+    near = [(abs((k + 0.5) * fs - prefer), k) for k in frames
+            if abs((k + 0.5) * fs - prefer) <= JUNCTION_S and db[k] <= _clean_level(env, elevel)]
+    return (min(near)[1] + 0.5) * fs if near else None
 
 
 def removed_still_heard(word_cuts, words, kept, blocks, edited_words, window_s=0.45):
@@ -525,14 +558,15 @@ WORD_REMOVALS_MAX = 200
 
 def word_removal_cuts(words, removals, duration, env=None):
     """apply_cuts(remove_words=...): [{first, last, reason}] word-index ranges (start_edit's `words` indexes, inclusive)
-    -> [{start_s, end_s, reason, words}] cuts placed against the waveform by word_span_cut. Raises ValueError with a
+    -> ([{start_s, end_s, reason, words}] cuts placed against the waveform by word_span_cut, [skipped]): a removal whose
+    edge can't land in a quiet frame is skipped (the word stays) rather than clip a sound. Raises ValueError with a
     plain reason for a malformed list. The caller (an editor: Clips' tightening pass or the agent) owns WHICH words go;
     this only places the cut so no neighbouring word is clipped (wizard-os#1078)."""
     if not isinstance(removals, list) or len(removals) > WORD_REMOVALS_MAX:
         raise ValueError(f"remove_words must be a list of at most {WORD_REMOVALS_MAX} {{first, last, reason}} word ranges")
     level = speech_level(env, words) if env else None
     elevel = speech_level(env, words, broadband=True) if env else None
-    out, taken = [], set()
+    out, skipped, taken = [], [], set()
     for r in removals:
         if not isinstance(r, dict):
             raise ValueError("each remove_words entry must be an object {first, last, reason}")
@@ -551,8 +585,14 @@ def word_removal_cuts(words, removals, duration, env=None):
         if hi - lo < 0.01:
             continue
         text = " ".join(str(w["word"]) for w in words[first:last + 1])
+        loud = [x for x, t in (("start", lo), ("end", hi)) if t not in (0.0, duration) and edge_in_sound(env, t, elevel)]
+        if loud:
+            # No quiet point between this span and its neighbour: cutting would clip a sound (wizard-os#1078). Keep it.
+            skipped.append({"words": [first, last], "text": text[:120], "start_s": lo, "end_s": hi,
+                            "why": f"no quiet point to cut at its {' and '.join(loud)}: the word stays rather than clip a sound"})
+            continue
         out.append({"start_s": lo, "end_s": hi, "reason": f"{reason[:300]} ('{text[:120]}')", "words": [first, last]})
-    return out
+    return out, skipped
 
 
 def candidates_from(words, duration, env=None):

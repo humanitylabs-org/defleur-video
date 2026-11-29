@@ -1453,6 +1453,8 @@ print(json.dumps(out))
                 if kind == "tone":
                     env = 0.55 + 0.45 * math.sin(2 * math.pi * 4 * t)
                     v = env * sum(math.sin(2 * math.pi * 140 * k * t) / k for k in range(1, 6)) * 0.18
+                elif kind == "steady":  # voiced with no dips at all (connected speech with no gap between words)
+                    v = sum(math.sin(2 * math.pi * 140 * k * t) / k for k in range(1, 6)) * 0.18
                 elif kind == "hiss":  # quiet sibilant tail, ~20 dB below the voiced parts
                     v = rnd.uniform(-1, 1) * 0.03
                 else:
@@ -1536,14 +1538,15 @@ print(json.dumps(out))
         env = self._envelope([("tone", 1.0), ("quiet", 0.1), ("tone", 0.3), ("quiet", 0.6), ("tone", 1.0)])
         words = [{"word": "we", "start": 0.0, "end": 1.0}, {"word": "like,", "start": 1.1, "end": 1.4},
                  {"word": "notice", "start": 2.0, "end": 3.0}]
-        (cut,) = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "filler like"}], 3.0, env)
+        (cut,), skipped = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "filler like"}], 3.0, env)
+        self.assertEqual(skipped, [])
         self.assertGreaterEqual(cut["start_s"], 1.0)              # never into "we"
         self.assertLessEqual(cut["end_s"], 2.0)                   # never into "notice"
         self.assertLessEqual(cut["start_s"], 1.1)                 # the whole "like" goes
         self.assertGreater(cut["end_s"], 1.8)                     # and most of the 0.6 s pause after it
         self.assertIn("filler like", cut["reason"])
         self.assertEqual(cut["words"], [1, 1])
-        no_env = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "x"}], 3.0)
+        no_env, _ = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "x"}], 3.0)
         self.assertTrue(1.0 < no_env[0]["start_s"] <= 1.08 and 1.42 <= no_env[0]["end_s"] < 2.0, no_env)
         for bad, msg in (([{"first": 5, "last": 5, "reason": "x"}], "word indexes"), ([{"first": 1, "last": 1}], "reason"),
                          ([{"first": 0, "last": 0, "reason": "x"}, {"first": 0, "last": 1, "reason": "y"}], "overlaps"),
@@ -1559,7 +1562,7 @@ print(json.dumps(out))
         env = self._envelope([("tone", 1.0), ("quiet", 0.2), ("tone", 0.3), ("quiet", 1.0), ("tone", 1.0)])
         words = [{"word": "them,", "start": 0.0, "end": 1.0}, {"word": "right?", "start": 1.35, "end": 1.5},
                  {"word": "Like", "start": 2.5, "end": 3.5}]
-        (cut,) = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "tag"}], 3.5, env)
+        (cut,), _ = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "tag"}], 3.5, env)
         self.assertLessEqual(cut["start_s"], 1.2, cut)       # from the real onset, not the aligned 1.35
         self.assertGreaterEqual(cut["start_s"], 1.0, cut)    # never into "them,"
         self.assertLessEqual(cut["end_s"], 2.5, cut)
@@ -1574,6 +1577,28 @@ print(json.dumps(out))
         wc = [{"start_s": 1.3, "end_s": 2.4, "words": [1, 1]}]
         self.assertEqual([r["word"] for r in removed_still_heard(wc, words, kept, blocks, heard)], ["right"])
         self.assertEqual(removed_still_heard(wc, words, kept, blocks, [heard[0], heard[2]]), [])
+
+    def test_an_early_aligned_removal_never_cuts_into_the_neighbours_vowel(self):
+        """The tester's false start 'that's, it's like': alignment ended 'think' at 6.80 s while its vowel ran to 6.85 s, and
+        the cut started inside it (clipping the 'k'). The cut now starts in the quiet gap; with no quiet point, the word stays."""
+        from editing import edge_in_sound, word_removal_cuts
+        # 0-1.05 "think" (aligned to 0.0-1.0) | 1.05-1.15 quiet | 1.15-1.5 "that's," | 1.5-2.0 quiet | 2.0-3.0 "we"
+        env = self._envelope([("tone", 1.05), ("quiet", 0.1), ("tone", 0.35), ("quiet", 0.5), ("tone", 1.0)])
+        words = [{"word": "think", "start": 0.0, "end": 1.0}, {"word": "that's,", "start": 1.0, "end": 1.45},
+                 {"word": "we", "start": 2.0, "end": 3.0}]
+        (cut,), skipped = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "false start"}], 3.0, env)
+        self.assertEqual(skipped, [])
+        self.assertGreaterEqual(cut["start_s"], 1.05, cut)   # after the vowel of "think" ends
+        self.assertLessEqual(cut["start_s"], 1.15, cut)      # and before "that's" starts
+        self.assertFalse(edge_in_sound(env, cut["start_s"], words=words), cut)
+        self.assertFalse(edge_in_sound(env, cut["end_s"], words=words), cut)
+        # Connected speech with no dip at all between the words: the removal is skipped, never cut through a sound.
+        env2 = self._envelope([("tone", 0.5), ("steady", 2.0), ("tone", 0.5)])
+        words2 = [{"word": "a", "start": 0.0, "end": 1.0}, {"word": "like", "start": 1.0, "end": 2.0}, {"word": "b", "start": 2.0, "end": 3.0}]
+        cuts2, skipped2 = word_removal_cuts(words2, [{"first": 1, "last": 1, "reason": "filler"}], 3.0, env2)
+        self.assertEqual(cuts2, [])
+        self.assertIn("no quiet point", skipped2[0]["why"])
+        self.assertTrue(edge_in_sound(env2, 1.0, words=words2))
 
     def test_assembled_splices_get_a_short_declick_ramp(self):
         """wizard-os#1078: a hard sample splice clicks; each side of a splice fades over 5 ms, nothing else changes."""

@@ -24,7 +24,7 @@ from typing import Any
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # run with -I: make the app's pure helpers importable
-from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard,  # noqa: E402,F401
+from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard, edge_in_sound,  # noqa: E402,F401
                      cut_regions, cut_sound_check, delivery_word_review, diff_words, edit_word_review,
                      recheck_result, recheck_windows, parse_caption_spellings, parse_vocabulary)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
@@ -703,6 +703,10 @@ def do_apply_cuts(run: dict) -> dict:
         review_words.update(lost_near_cuts=lost_near, lost_near_cuts_heard_on_local_recheck=recovered, fail=bool(lost_near))
     fillers_left = [w for w in got if w in FILLERS]
     still_heard = removed_still_heard(run["params"].get("word_cuts") or [], words, kept_words, blocks, edited_words)
+    # Every cut edge, measured on the source: one inside a sound clips it (reported; the agent decides; wizard-os#1078).
+    src_env = artifact(edit["jobs"]["source_audio"], "energy.json")
+    edges_loud = [{"source_s": t, "edge": side} for c in cuts for side, t in (("start", c["start_s"]), ("end", c["end_s"]))
+                  if 0.0 < t < duration and edge_in_sound(src_env, t, words=words)]
     sound = cut_sound_check(cuts, artifact(edit["jobs"]["source_audio"], "energy.json"), words)
 
     cand_rows = []
@@ -788,7 +792,9 @@ def do_apply_cuts(run: dict) -> dict:
         "asr_variance_far_from_cuts": review_words["asr_variance_far_from_cuts"],
         "lost_word_basis": review_words["basis"],
         "fillers_still_heard": fillers_left,
-        **({"word_cuts": run["params"]["word_cuts"], "removed_words_still_heard": still_heard,
+        "cut_edges_in_sound": edges_loud,
+        **({"word_cuts": run["params"]["word_cuts"], "word_cuts_skipped": run["params"].get("word_cuts_skipped") or [],
+            "removed_words_still_heard": still_heard,
             "removed_words_note": ("remove_words the re-transcribed edit still hears at their splice (a leftover fragment): "
                                    "widen that cut or keep the word.")} if run["params"].get("word_cuts") else {}),
         "fillers_heard_in_edit_only": fillers_edit_only, "fillers_in_source_only": fillers_source_only,
@@ -1234,7 +1240,7 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
         if not done:
             raise ToolError("run start_edit for this project first and wait for it to finish (get_status)")
         edit = done[-1]["result"]
-        word_cuts = []
+        word_cuts, skipped = [], []
         if remove_words:  # wizard-os#1078: language-level removals (Clips' tightening pass), placed by the app
             words = [{"word": w[1], "start": w[2], "end": w[3]} for w in edit["words"]]
             try:
@@ -1242,7 +1248,7 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
             except ToolError:
                 env = None
             try:
-                word_cuts = word_removal_cuts(words, remove_words, edit["duration_s"], env)
+                word_cuts, skipped = word_removal_cuts(words, remove_words, edit["duration_s"], env)
             except ValueError as e:
                 raise ToolError(str(e)) from None
         asked = segments if isinstance(segments, list) else clean_cuts(segments, edit["duration_s"])  # plain shape error
@@ -1250,8 +1256,8 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
                           edit["duration_s"])
         keeps_from(cuts, edit["duration_s"])
         params = {"cuts": cuts, "duration_s": edit["duration_s"], "edit": edit, "base_url": base_url(ctx)}
-        if word_cuts:
-            params["word_cuts"] = word_cuts
+        if remove_words:
+            params["word_cuts"], params["word_cuts_skipped"] = word_cuts, skipped
         if caption_spellings is not None:
             params["caption_spellings"] = check_spellings(caption_spellings)
         with LOCK:
@@ -1259,7 +1265,7 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
                 raise ToolError("a run is already in progress for this project; call get_status(project_id)")
             run = start_run("apply_cuts", project_id, params, do_apply_cuts)
         return {"run_id": run["id"], "state": "running", "cuts": cuts,
-                **({"word_cuts": word_cuts} if remove_words else {}),
+                **({"word_cuts": word_cuts, "word_cuts_skipped": skipped} if remove_words else {}),
                 "next": f"Call get_status('{run['id']}') now and keep calling it until state is 'done' (each call waits up to ~55 s)."}
     return _result(go)
 
