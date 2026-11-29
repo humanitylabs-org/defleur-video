@@ -501,8 +501,10 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
         ledger = json.loads((bundle / "edit-map.json").read_text())
         self.assertEqual(ledger["samples"], int(1.4 * 48000))
         with wave.open(str(bundle / "source.wav")) as s, wave.open(str(bundle / "edited.wav")) as e:
-            s.setpos(int(1.1 * 48000)); tail = s.readframes(int(.9 * 48000))
-            e.setpos(int(.5 * 48000)); self.assertEqual(e.readframes(int(.9 * 48000)), tail)
+            # Sample-exact apart from the 5 ms de-click ramp (240 samples) after the splice (wizard-os#1078).
+            s.setpos(int(1.1 * 48000) + 240); tail = s.readframes(int(.9 * 48000) - 240)
+            e.setpos(int(.5 * 48000) + 240); self.assertEqual(e.readframes(int(.9 * 48000) - 240), tail)
+        self.assertEqual(json.loads((bundle / "declick.json").read_text())["splices"][0]["ramp_samples"], 240)
         regions = [{"mode": "keep", "start_s": .1, "end_s": .4, "word": "Hello"}, {"mode": "drop", "start_s": .6, "end_s": .9, "word": "um"},
                    {"mode": "keep", "start_s": 1.2, "end_s": 1.6, "word": "world"}]
         audit = self.stage(pid, "speech-cut-audit", {"assemble_job": asm["id"], "regions": regions})
@@ -1498,7 +1500,7 @@ print(json.dumps(out))
         mid = [p for p in proposed3 if 1.45 < p["start_s"] < 3.0]
         self.assertEqual(len(mid), 1, proposed3)
         self.assertGreaterEqual(mid[0]["start_s"], 1.75, mid)  # tail ends at 1.70 s; +0.1 s margin (frame rounding)
-        self.assertLessEqual(mid[0]["end_s"], 3.05 - 0.15 + 1e-6, mid)
+        self.assertLessEqual(mid[0]["end_s"], 3.05 - 0.1 + 1e-6, mid)  # EDGE_GUARD_S (0.1 s since wizard-os#1078)
         # apply_cuts' check measures hand-written cuts too; the override flag is explicit.
         hand = [{"start_s": 2.5, "end_s": 5.5}]
         r = cut_sound_check(hand, env, a + c)
@@ -1508,6 +1510,90 @@ print(json.dumps(out))
         self.assertTrue(cut_sound_check([{"start_s": 2.1, "end_s": 2.9}], env, a + c)["pass"])
         # A cut over a transcribed word is speech the transcript explains; the word-loss check owns it, not this one.
         self.assertTrue(cut_sound_check([{"start_s": 0.5, "end_s": 1.0}], env, a + c)["pass"])
+
+    def test_pause_over_035_s_is_shortened_to_a_beat_of_about_02_s(self):
+        """wizard-os#1078: a 1 s pause kept 0.33 s and a 0.4 s pause wasn't touched; a Short wants a 0.15-0.25 s beat."""
+        from editing import PAUSE_S, candidates_from
+        self.assertLessEqual(PAUSE_S, 0.35)
+        env = self._envelope([("tone", 1.5), ("quiet", 1.0), ("tone", 1.5), ("quiet", 0.45), ("tone", 1.5)])
+        words = [{"word": "first", "start": 0.05, "end": 1.5}, {"word": "second.", "start": 2.5, "end": 4.0},
+                 {"word": "third", "start": 4.45, "end": 5.95}]
+        _, proposed, review, _ = candidates_from(words, 6.0, env)
+        self.assertEqual(review, [])
+        one = [p for p in proposed if 1.5 <= p["start_s"] and p["end_s"] <= 2.5]
+        short = [p for p in proposed if 4.0 <= p["start_s"] and p["end_s"] <= 4.45]
+        self.assertEqual(len(one), 1, proposed)
+        self.assertEqual(len(short), 1, proposed)
+        for gap, (cut,) in ((1.0, one), (0.45, short)):
+            kept = gap - (cut["end_s"] - cut["start_s"])
+            self.assertGreaterEqual(kept, 0.15, (gap, cut))
+            self.assertLessEqual(kept, 0.25 + 0.02, (gap, cut))  # 10 ms envelope frames
+
+    def test_word_removals_are_placed_inside_neighbours_and_close_the_pause(self):
+        """apply_cuts(remove_words=...): language-level removals (filler 'like', a false start) are cut without touching
+        the neighbouring words, and the pause around them closes to the same ~0.2 s beat (wizard-os#1078)."""
+        from editing import word_removal_cuts
+        env = self._envelope([("tone", 1.0), ("quiet", 0.1), ("tone", 0.3), ("quiet", 0.6), ("tone", 1.0)])
+        words = [{"word": "we", "start": 0.0, "end": 1.0}, {"word": "like,", "start": 1.1, "end": 1.4},
+                 {"word": "notice", "start": 2.0, "end": 3.0}]
+        (cut,) = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "filler like"}], 3.0, env)
+        self.assertGreaterEqual(cut["start_s"], 1.0)              # never into "we"
+        self.assertLessEqual(cut["end_s"], 2.0)                   # never into "notice"
+        self.assertLessEqual(cut["start_s"], 1.1)                 # the whole "like" goes
+        self.assertGreater(cut["end_s"], 1.8)                     # and most of the 0.6 s pause after it
+        self.assertIn("filler like", cut["reason"])
+        self.assertEqual(cut["words"], [1, 1])
+        no_env = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "x"}], 3.0)
+        self.assertTrue(1.0 < no_env[0]["start_s"] <= 1.08 and 1.42 <= no_env[0]["end_s"] < 2.0, no_env)
+        for bad, msg in (([{"first": 5, "last": 5, "reason": "x"}], "word indexes"), ([{"first": 1, "last": 1}], "reason"),
+                         ([{"first": 0, "last": 0, "reason": "x"}, {"first": 0, "last": 1, "reason": "y"}], "overlaps"),
+                         ("x", "list")):
+            with self.assertRaisesRegex(ValueError, msg):
+                word_removal_cuts(words, bad, 3.0)
+
+    def test_a_late_aligned_word_is_cut_from_its_real_onset_and_a_leftover_is_reported(self):
+        """The real Short: alignment put a tag "right?" 0.15 s late, so a cut from its aligned start left "ri-" in the edit
+        and the re-transcription still heard it (wizard-os#1078). The cut follows the sound to the word's real onset."""
+        from editing import removed_still_heard, word_removal_cuts, cut_sound_check
+        # 0-1.0 "them," | 1.0-1.2 quiet | 1.2-1.5 "right?" (aligned 1.35-1.5) | 1.5-2.5 quiet | 2.5-3.5 "like"
+        env = self._envelope([("tone", 1.0), ("quiet", 0.2), ("tone", 0.3), ("quiet", 1.0), ("tone", 1.0)])
+        words = [{"word": "them,", "start": 0.0, "end": 1.0}, {"word": "right?", "start": 1.35, "end": 1.5},
+                 {"word": "Like", "start": 2.5, "end": 3.5}]
+        (cut,) = word_removal_cuts(words, [{"first": 1, "last": 1, "reason": "tag"}], 3.5, env)
+        self.assertLessEqual(cut["start_s"], 1.2, cut)       # from the real onset, not the aligned 1.35
+        self.assertGreaterEqual(cut["start_s"], 1.0, cut)    # never into "them,"
+        self.assertLessEqual(cut["end_s"], 2.5, cut)
+        kept_beat = (cut["start_s"] - 1.0) + (2.5 - cut["end_s"])
+        self.assertLessEqual(kept_beat, 0.25 + 0.03, cut)    # the pauses on both sides close to one ~0.2 s beat
+        # The sound check counts the removed word's own (misaligned) sound as explained, not as untranscribed speech.
+        self.assertTrue(cut_sound_check([cut], env, words)["pass"])
+        # A leftover: the edit still hears "right" at the splice although no kept word there is "right".
+        blocks = [{"start_s": 0.0, "end_s": 1.3}, {"start_s": 2.4, "end_s": 3.5}]
+        kept = [{"word": "them,", "start": 0.0, "end": 1.0, "index": 0}, {"word": "Like", "start": 2.5, "end": 3.5, "index": 2}]
+        heard = [{"word": "them", "start": 0.1, "end": 0.9}, {"word": "right", "start": 1.2, "end": 1.3}, {"word": "like", "start": 1.4, "end": 2.3}]
+        wc = [{"start_s": 1.3, "end_s": 2.4, "words": [1, 1]}]
+        self.assertEqual([r["word"] for r in removed_still_heard(wc, words, kept, blocks, heard)], ["right"])
+        self.assertEqual(removed_still_heard(wc, words, kept, blocks, [heard[0], heard[2]]), [])
+
+    def test_assembled_splices_get_a_short_declick_ramp(self):
+        """wizard-os#1078: a hard sample splice clicks; each side of a splice fades over 5 ms, nothing else changes."""
+        import array, struct, workflow
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "e.wav"
+            with wave.open(str(wav), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000); w.writeframes(struct.pack("<h", 10000) * 48000)
+            segs = [{"start_sample": 0, "end_sample": 24000, "output_start_sample": 0, "output_end_sample": 24000},
+                    {"start_sample": 30000, "end_sample": 54000, "output_start_sample": 24000, "output_end_sample": 48000}]
+            rows = workflow.declick(wav, segs)
+            with wave.open(str(wav)) as w:
+                self.assertEqual(w.getnframes(), 48000)
+                data = array.array("h", w.readframes(48000))
+        self.assertEqual(rows, [{"output_sample": 24000, "output_s": 0.5, "ramp_samples": 240}])
+        self.assertEqual(data[23759], 10000)                 # untouched before the ramp
+        self.assertLess(abs(data[23999]), 100)               # faded out at the splice
+        self.assertLess(abs(data[24000]), 100)               # faded in after it
+        self.assertEqual(data[24240], 10000)                 # untouched after the ramp
+        self.assertEqual(sum(1 for x in data if x != 10000), 479)  # the ramp in reaches full gain on its last sample
 
     def _rumble_wav(self, path, plan, rate=48000):
         """Like _speechy_wav, but the 'room' parts are loud low-frequency rumble (AC/handling noise, < 120 Hz) with
@@ -1875,7 +1961,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.10.1")
+        self.assertEqual(caps["version"], "0.11.0")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])

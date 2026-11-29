@@ -255,14 +255,15 @@ def align_words(a, b, indices=False):
 FILLERS = {"um", "umm", "uhm", "uh", "uhh", "erm", "er", "ah", "hmm", "mm", "mhm"}
 # Tokens reported separately when one transcript has them and the other doesn't (James' asr.py: ASR can omit fillers).
 REPORT_FILLERS = FILLERS | {"oh", "ahh", "eh"}
-PAUSE_S = 0.5          # gaps between words longer than this are pause candidates
+PAUSE_S = 0.35         # gaps between words longer than this are pause candidates (wizard-os#1078: was 0.5)
 HANDLE_S = 0.12        # silence kept on each side of a cut
 SPEECH_DROP_DB = 15.0  # a 10 ms frame louder than (file speech level - 15 dB) is speech-like
 SPEECH_FLOOR_DB = -50.0
 SPEECH_GUARD_S = 0.06  # speech-like audio an applied cut may contain outside transcribed words
 REVIEW_MIN_S = 0.1     # speech-like audio inside a gap (after edge tails) that makes it untranscribed_sound
 WORD_PAD_S = 0.05
-EDGE_GUARD_S = 0.15    # minimum distance from a pause cut to the nearest (aligned) word
+EDGE_GUARD_S = 0.1     # minimum distance from a pause cut to the nearest (aligned) word: with TAIL_MARGIN_S a
+                       # shortened pause keeps a ~0.2 s beat (0.1 s past each audible edge; wizard-os#1078, was 0.15)
 TAIL_MARGIN_S = 0.1    # extra silence kept after a word's audible tail / before its audible onset
 TAIL_DROP_DB = 30.0    # word tails/onsets (sibilants, soft onsets): frames above (level - 30 dB) or floor + 6 dB
 NOISE_MARGIN_DB = 6.0  # room tone: a frame must also be this far above the file's noise floor to count as speech-like
@@ -402,6 +403,160 @@ def _marker_at(words, i):
     return 0
 
 
+def word_span_cut(words, i, j, duration, env=None, level=None, elevel=None):
+    """Cut [lo, hi] that removes words i..j (inclusive) and nothing of their neighbours.
+
+    The span's own aligned edges +-0.02 s, kept inside the neighbours (_inside_neighbours), then extended into the
+    measured-silent part of the gaps on each side (quiet_span: past the neighbour's audible tail/onset + TAIL_MARGIN_S),
+    so removing a word also shortens the pause around it to the same ~0.2 s beat a pause cut leaves. Without an
+    energy envelope only the tight word span is cut."""
+    if env is not None and level is None:
+        level, elevel = speech_level(env, words), speech_level(env, words, broadband=True)
+    first, last = words[i], words[j]
+    prev_end = words[i - 1]["end"] if i else 0.0
+    next_start = words[j + 1]["start"] if j + 1 < len(words) else duration
+    cut = list(_inside_neighbours(first["start"] - 0.02, last["end"] + 0.02, first, prev_end if i else None,
+                                  next_start if j + 1 < len(words) else None, duration))
+    if j > i:  # _inside_neighbours' fallback uses the first word only; a span always reaches its last word
+        cut[1] = max(cut[1], round(min(last["end"], next_start if j + 1 < len(words) else duration), 3))
+    if env:
+        # Aligned edges between words that touch are only estimates (wizard-os#1078: a removed "like" kept its "-ke").
+        # Move each edge to the quietest 10 ms frame near it (the dip between two words), never past a neighbour's middle.
+        prev_mid = (words[i - 1]["start"] + words[i - 1]["end"]) / 2 if i else 0.0
+        next_mid = (words[j + 1]["start"] + words[j + 1]["end"]) / 2 if j + 1 < len(words) else duration
+        # A word aligned late or early: its sound runs on into the gap. Follow that unbroken audible run to its real
+        # onset/offset (never past the neighbour's aligned edge), then look for the dip there.
+        s0 = _audible_run(env, elevel, first["start"], (prev_end + NEIGHBOUR_MARGIN_S) if i else 0.0, -1)
+        e0 = _audible_run(env, elevel, last["end"], (next_start - NEIGHBOUR_MARGIN_S) if j + 1 < len(words) else duration, 1)
+        lo = _valley(env, level, max(prev_mid, s0 - VALLEY_OUT_S), min(s0 + VALLEY_IN_S, last["end"]))
+        hi = _valley(env, level, max(e0 - VALLEY_IN_S, first["start"]), min(next_mid, e0 + VALLEY_OUT_S))
+        if lo is None and s0 < first["start"] - 0.02:
+            lo = s0
+        if hi is None and e0 > last["end"] + 0.02:
+            hi = e0
+        if lo is not None and (i == 0 or lo > prev_end - VALLEY_OUT_S):
+            cut[0] = round(lo, 3)
+        if hi is not None and hi > cut[0] + 0.01:
+            cut[1] = round(hi, 3)
+        # Then extend into the measured-silent part of the gaps around the span (between the neighbour and the removed
+        # word's real edge found above), never into a neighbour's tail: the pause closes to the same ~0.2 s beat.
+        loud = lambda a, b: speech_like(env, a, b, level, words)
+        lo = 0.0 if i == 0 else _beat_edge(env, elevel, prev_end, cut[0], 1)
+        hi = duration if j + 1 == len(words) else _beat_edge(env, elevel, next_start, cut[1], -1)
+        if lo < cut[0] and loud(lo, cut[0]) <= SPEECH_GUARD_S:
+            cut[0] = round(lo, 3)
+        if hi > cut[1] and loud(cut[1], hi) <= SPEECH_GUARD_S:
+            cut[1] = round(hi, 3)
+    return cut
+
+
+def _beat_edge(env, elevel, t, toward, step):
+    """Where a cut may start (step +1: after the word that ends at t) or end (step -1: before the word that starts at
+    t): EDGE_GUARD_S past t and TAIL_MARGIN_S past that word's audible tail/onset, never past `toward`."""
+    run = _audible_run(env, elevel, t, toward, step, bridge_s=0.12)
+    edge = max(t + EDGE_GUARD_S, run + TAIL_MARGIN_S) if step > 0 else min(t - EDGE_GUARD_S, run - TAIL_MARGIN_S)
+    return min(edge, toward) if step > 0 else max(edge, toward)
+
+
+VALLEY_OUT_S = 0.08   # how far outside a removed word's aligned edge its real edge may lie
+VALLEY_IN_S = 0.05    # and how far inside
+VALLEY_DROP_DB = 25.0  # a dip counts as a word boundary only this far below the speech level
+
+
+def _audible_run(env, elevel, t, limit, step, bridge_s=0.0):
+    """From t, follow frames above the word-edge threshold (step -1: backwards, +1: forwards), never past limit; quiet
+    stretches up to bridge_s don't end the run (a breathy release). Returns where the run ends (t when it's quiet there)."""
+    if elevel is None:
+        return t
+    fs, db, thr = env["frame_s"], _band(env, broadband=True), _edge_threshold(env, elevel)
+    k = int(round(t / fs)) - (1 if step < 0 else 0)
+    edge, quiet = t, 0.0
+    while 0 <= k < len(db) and ((k * fs >= limit - 1e-9) if step < 0 else ((k + 1) * fs <= limit + 1e-9)):
+        if db[k] > thr:
+            edge, quiet = (k * fs if step < 0 else (k + 1) * fs), 0.0
+        else:
+            quiet += fs
+            if quiet > bridge_s:
+                break
+        k += step
+    return edge
+
+
+def _valley(env, level, a, b):
+    """Centre of the quietest voice-band 10 ms frame in [a, b], or None when no frame there is a real dip."""
+    if level is None or b - a < env["frame_s"]:
+        return None
+    fs, db = env["frame_s"], _band(env)
+    frames = [(db[k], abs((k + 0.5) * fs - (a + b) / 2), k) for k in range(max(0, int(a / fs)), min(len(db), int(math.ceil(b / fs))))
+              if a <= (k + 0.5) * fs <= b]
+    if not frames:
+        return None
+    low, _, k = min(frames)
+    return (k + 0.5) * fs if low <= max(level - VALLEY_DROP_DB, noise_floor(env) + NOISE_MARGIN_DB) else None
+
+
+def removed_still_heard(word_cuts, words, kept, blocks, edited_words, window_s=0.45):
+    """Removed words the re-transcribed edit still hears at their splice: a leftover fragment (wizard-os#1078).
+
+    For each word cut, count each removed token among the edited ASR words within window_s of the splice, and among the
+    KEPT source words that land in that window; more heard than kept means part of the removed word is still there."""
+    out = []
+    for c in word_cuts:
+        a, b = c["words"]
+        at = source_to_edited(c["start_s"], blocks)
+        if at is None:
+            at = next((source_to_edited(float(x["start_s"]), blocks) for x in sorted(blocks, key=lambda x: float(x["start_s"]))
+                       if float(x["start_s"]) >= c["end_s"] - 1e-6), None)
+        if at is None:
+            continue
+        heard = [_norm(w["word"]) for w in edited_words if abs((float(w["start"]) + float(w["end"])) / 2 - at) <= window_s]
+        near_kept = []
+        for k in kept:
+            t = source_to_edited((float(k["start"]) + float(k["end"])) / 2, blocks)
+            if t is not None and abs(t - at) <= window_s:
+                near_kept.append(_norm(k["word"]))
+        for tok in {_norm(w["word"]) for w in words[a:b + 1]} - {""}:
+            if heard.count(tok) > near_kept.count(tok):
+                out.append({"word": tok, "words": [a, b], "source_cut": [c["start_s"], c["end_s"]], "edited_s": round(at, 3)})
+                break
+    return out
+
+
+WORD_REMOVALS_MAX = 200
+
+
+def word_removal_cuts(words, removals, duration, env=None):
+    """apply_cuts(remove_words=...): [{first, last, reason}] word-index ranges (start_edit's `words` indexes, inclusive)
+    -> [{start_s, end_s, reason, words}] cuts placed against the waveform by word_span_cut. Raises ValueError with a
+    plain reason for a malformed list. The caller (an editor: Clips' tightening pass or the agent) owns WHICH words go;
+    this only places the cut so no neighbouring word is clipped (wizard-os#1078)."""
+    if not isinstance(removals, list) or len(removals) > WORD_REMOVALS_MAX:
+        raise ValueError(f"remove_words must be a list of at most {WORD_REMOVALS_MAX} {{first, last, reason}} word ranges")
+    level = speech_level(env, words) if env else None
+    elevel = speech_level(env, words, broadband=True) if env else None
+    out, taken = [], set()
+    for r in removals:
+        if not isinstance(r, dict):
+            raise ValueError("each remove_words entry must be an object {first, last, reason}")
+        first, last = r.get("first"), r.get("last", r.get("first"))
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (first, last)) or not 0 <= first <= last < len(words):
+            raise ValueError(f"remove_words entry {r} needs word indexes 0 <= first <= last < {len(words)} (start_edit's words)")
+        if last - first >= 12:
+            raise ValueError(f"remove_words entry {first}-{last} is longer than 12 words; cut ranges that long with segments")
+        if taken & set(range(first, last + 1)):
+            raise ValueError(f"remove_words entry {first}-{last} overlaps another entry")
+        taken |= set(range(first, last + 1))
+        reason = str(r.get("reason", "")).strip()
+        if not reason:
+            raise ValueError("every remove_words entry needs a truthful reason")
+        lo, hi = word_span_cut(words, first, last, duration, env, level, elevel)
+        if hi - lo < 0.01:
+            continue
+        text = " ".join(str(w["word"]) for w in words[first:last + 1])
+        out.append({"start_s": lo, "end_s": hi, "reason": f"{reason[:300]} ('{text[:120]}')", "words": [first, last]})
+    return out
+
+
 def candidates_from(words, duration, env=None):
     """Filler / repeat / pause candidates, the default cut proposal, and gaps with untranscribed sound.
 
@@ -419,15 +574,7 @@ def candidates_from(words, duration, env=None):
         prev_end = words[i - 1]["end"] if i else 0.0
         next_start = words[i + 1]["start"] if i + 1 < len(words) else duration
         if n in FILLERS:
-            cut = list(_inside_neighbours(w["start"] - 0.02, w["end"] + 0.02, w, prev_end if i else None,
-                                          next_start if i + 1 < len(words) else None, duration))
-            if env:  # extend into the measured-silent part of the gaps around the filler, never into a neighbour's tail
-                left = quiet_span(env, elevel, prev_end, w["start"], lead=i == 0)
-                right = quiet_span(env, elevel, w["end"], next_start, trail=i + 1 == len(words))
-                if left and loud(left[0], w["start"]) <= SPEECH_GUARD_S:
-                    cut[0] = left[0]
-                if right and loud(w["end"], right[1]) <= SPEECH_GUARD_S:
-                    cut[1] = right[1]
+            cut = word_span_cut(words, i, i, duration, env, level, elevel)
             cands.append({"kind": "filler", "word": w["word"], "word_index": i, "start_s": w["start"], "end_s": w["end"],
                           "cut": cut, "reason": f"filler '{w['word']}'"})
         if i + 1 < len(words) and n and n == _norm(words[i + 1]["word"]) and n not in FILLERS:
@@ -489,8 +636,9 @@ def candidates_from(words, duration, env=None):
               "review_min_s": REVIEW_MIN_S, "edge_guard_s": EDGE_GUARD_S, "tail_margin_s": TAIL_MARGIN_S,
               "tail_threshold_db_below_level": TAIL_DROP_DB, "measured": env is not None,
               "basis": "10 ms RMS envelope of the 48 kHz source vs the median loudness of aligned words; frames inside "
-                       "aligned words (+-50 ms) are not counted. Pause cuts stay >= 0.15 s from words and 0.1 s past any "
-                       "audible tail/onset (frames above level - 30 dB or noise floor + 6 dB)."}
+                       "aligned words (+-50 ms) are not counted. Gaps over " f"{PAUSE_S:g} s are shortened; cuts stay >= "
+                       f"{EDGE_GUARD_S:g} s from words and {TAIL_MARGIN_S:g} s past any audible tail/onset (frames above "
+                       "level - 30 dB or noise floor + 6 dB), leaving a ~0.2 s beat.", "pause_min_s": PAUSE_S}
     return cands, merged, review, screen
 
 
@@ -501,10 +649,13 @@ def cut_sound_check(cuts, env, words):
     rows, failures = [], []
     for c in cuts:
         s = speech_like(env, c["start_s"], c["end_s"], level, words)
-        row = {"start_s": c["start_s"], "end_s": c["end_s"], "speech_like_s": s,
+        # Words wholly inside the cut are being removed: when their alignment is off (often the first word of a file),
+        # their own sound sits elsewhere in the cut and is not "unexplained". Allow up to their aligned length.
+        inside = round(sum(w["end"] - w["start"] for w in words if w["start"] >= c["start_s"] - 1e-6 and w["end"] <= c["end_s"] + 1e-6), 2)
+        row = {"start_s": c["start_s"], "end_s": c["end_s"], "speech_like_s": s, "removed_words_s": inside,
                "owner_approved_sound": bool(c.get("owner_approved_sound"))}
         rows.append(row)
-        if s > SPEECH_GUARD_S and not row["owner_approved_sound"]:
+        if s > SPEECH_GUARD_S + inside and not row["owner_approved_sound"]:
             failures.append(f"cut {c['start_s']:.2f}-{c['end_s']:.2f} s contains about {s:.1f} s of speech-like audio "
                             "that the transcript does not account for")
     return {"speech_level_dbfs": level, "guard_s": SPEECH_GUARD_S, "cuts": rows, "failures": failures,

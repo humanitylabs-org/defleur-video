@@ -22,8 +22,14 @@ this full edit, in James' house style, with no style questions.
 ## James' house style (the default)
 
 - **Tight audio.** A short has no dead air. Remove every filler (um, uh, erm), stutter and restart, comma-isolated padding
-  ("..., you know, ...", "..., I mean, ...", "..., like, ...", "..., right, ..."), dead air at both ends, and every pause over 0.5 s
-  (shortened to a natural ~0.15-0.25 s beat, not removed to zero). `start_edit` proposes all of these by default.
+  ("..., you know, ...", "..., I mean, ...", "..., like, ...", "..., right, ..."), dead air at both ends, and every pause over 0.35 s
+  (shortened to a natural ~0.2 s beat, not removed to zero). `start_edit` proposes the ones rules can find. Read the transcript
+  for the rest (unpunctuated filler "like", tag "right?", lead-ins like "well, yeah, so", false starts and restarts) and remove them
+  with `apply_cuts(remove_words=[{first, last, reason}])` by word index; the app places those cuts against the waveform. Never
+  remove a content word or change what a sentence claims.
+- **A Short from Clips arrives tightened.** Clips runs its own tightening pass and locks the dialogue (a finished `apply_cuts` run
+  on the project) before it hands the Short to you. Keep that cut: report it, plan the motion, and call `apply_cuts` again only for
+  changes the owner asks for.
 - **Open on the hook.** If the first seconds are warm-up ("Okay, so today I'm going to share..."), propose starting on the first
   strong line and say so.
 - **Captions** (applied automatically from `defaults/james-preset.json`): heavy sans in ALL CAPS, 2-4 words per chunk, white

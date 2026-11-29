@@ -24,7 +24,7 @@ from typing import Any
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # run with -I: make the app's pure helpers importable
-from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from,  # noqa: E402,F401
+from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard,  # noqa: E402,F401
                      cut_regions, cut_sound_check, delivery_word_review, diff_words, edit_word_review,
                      recheck_result, recheck_windows, parse_caption_spellings, parse_vocabulary)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
@@ -184,9 +184,15 @@ RULES = [
     "Every deletion needs a truthful reason (filler, long pause, false start/restart, repeat, off-topic aside the owner approved).",
     "James' house tightening (default): remove EVERY filler (um/uh/erm), stutters and restarts (the first of a repeated word), "
     "comma-isolated verbal padding ('..., you know, ...', '..., I mean, ...', '..., like, ...', '..., right, ...'), dead air at the start "
-    "and end, and shorten every pause over 0.5 s. proposed_cuts already contains all of these: present them as the default and let "
-    "the owner strike any they want to keep. Cut in the silence around them: keep ~0.1 s of handle so no consonant, vowel tail or "
-    "breath release is clipped.",
+    "and end, and shorten every pause over 0.35 s to a natural ~0.2 s beat. proposed_cuts already contains the ones rules can find: present "
+    "them as the default and let the owner strike any they want to keep. Cut in the silence around them: keep ~0.1 s of handle past "
+    "every audible edge so no consonant, vowel tail or breath release is clipped.",
+    "Rules can't read language: read the transcript yourself for unpunctuated filler 'like', tag 'right?', 'I mean', throat-clearing "
+    "lead-ins ('well, yeah, so'), false starts ('I think that's, it's...') and restarts, and remove them with "
+    "apply_cuts(remove_words=[{first, last, reason}]) using start_edit's word indexes (the app places each cut against the waveform). "
+    "Never remove a content word or change what a sentence claims.",
+    "If the project already has a finished apply_cuts run made by the app that started it (Clips' tightened dialogue lock for a Short), "
+    "that cut is the approved dialogue: show it as done and go on to the motion plan. Call apply_cuts again only for changes the owner asks for.",
     "Open on the first strong word: if the opening is warm-up ('Okay, so today I'm going to...'), propose starting at the hook "
     "and say so in the approval question.",
     "If a tiny cut threatens a word, restore the whole clause instead of shaving it.",
@@ -225,7 +231,9 @@ GUIDE = {
         "source time range, the spoken words it explains, and what the viewer sees change (see motion_contract.beat_rules). Times are "
         "SOURCE seconds for now; they are converted to edited seconds in step 7.",
         "5. ONE approval question: show the cut list (time, words, reason, and any untranscribed_sound gaps) AND the motion plan together; "
-        "ask the owner to approve or change either. Do not skip the cut approval. Do not apply cuts before the answer.",
+        "ask the owner to approve or change either. Do not skip the cut approval. Do not apply cuts before the answer. "
+        "Exception: when get_status(project_id) already shows a done apply_cuts run from the app (a Short's dialogue Clips tightened and "
+        "locked), that cut is approved: report it and ask only about the motion plan.",
         "6. apply_cuts(project_id, approved cuts) -> get_status until 'done'. If words_lost_near_cuts is non-empty or the dialogue gate "
         "failed, fix the cuts and apply again; asr_variance_far_from_cuts are untouched audio the second ASR pass missed (mention, not lost).",
         "7. Author the motion composition (motion_contract) with beat/insert times in EDITED seconds: convert each approved source "
@@ -576,7 +584,9 @@ def do_start_edit(run: dict) -> dict:
                  + "ALSO draft the motion plan now (workflow_guide step 4: 3-6 explanatory beats, each with its source time range, the "
                  "spoken words it explains and what the viewer sees change, plus any fullscreen inserts) and show the cuts and the motion "
                  "plan together in ONE question. Motion graphics are the default; only skip them if the owner asks for a plain video. "
-                 "After the owner approves, call apply_cuts(project_id, segments=<approved ranges to REMOVE>). "
+                 "Read the transcript for what rules miss (unpunctuated filler 'like', tag 'right?', lead-ins like 'well, yeah, so', false "
+                 "starts) and add those to the list too: they go to apply_cuts as remove_words=[{first, last, reason}] by word index. "
+                 "After the owner approves, call apply_cuts(project_id, segments=<approved ranges to REMOVE>, remove_words=<approved word ranges>). "
                  "Do not call apply_cuts without the owner's approval."),
     }
 
@@ -692,6 +702,7 @@ def do_apply_cuts(run: dict) -> dict:
         lost_near = [r for r in lost_near if not r.get("heard_on_local_recheck")]
         review_words.update(lost_near_cuts=lost_near, lost_near_cuts_heard_on_local_recheck=recovered, fail=bool(lost_near))
     fillers_left = [w for w in got if w in FILLERS]
+    still_heard = removed_still_heard(run["params"].get("word_cuts") or [], words, kept_words, blocks, edited_words)
     sound = cut_sound_check(cuts, artifact(edit["jobs"]["source_audio"], "energy.json"), words)
 
     cand_rows = []
@@ -777,6 +788,9 @@ def do_apply_cuts(run: dict) -> dict:
         "asr_variance_far_from_cuts": review_words["asr_variance_far_from_cuts"],
         "lost_word_basis": review_words["basis"],
         "fillers_still_heard": fillers_left,
+        **({"word_cuts": run["params"]["word_cuts"], "removed_words_still_heard": still_heard,
+            "removed_words_note": ("remove_words the re-transcribed edit still hears at their splice (a leftover fragment): "
+                                   "widen that cut or keep the word.")} if run["params"].get("word_cuts") else {}),
         "fillers_heard_in_edit_only": fillers_edit_only, "fillers_in_source_only": fillers_source_only,
         "asr_spelling_variants": variants,
         "filler_note": "ASR can omit fillers (James' asr.py), so a filler heard in only one transcript is listed here, not as lost/added content.",
@@ -1207,8 +1221,12 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
     "edited seconds that submit_motion's plan uses. caption_spellings (only with the owner's caption-spellings switch on): "
     "{\"heard words\": \"Right Spelling\"} for names the recogniser got wrong, e.g. {\"pug wudgies\": \"Pukwudgies\", "
     "\"novair|nover\": \"Novaire\"} ('|' = alternatives; case and punctuation ignored; may join words split across caption "
-    "chunks); render_final's burned captions use them."))
-def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spellings: dict | None = None) -> dict:
+    "chunks); render_final's burned captions use them. "
+    "remove_words (optional): word ranges to REMOVE by start_edit's word indexes, each {first, last, reason} (inclusive, at most "
+    "12 words), e.g. a filler 'like', a tag 'right', a lead-in 'well, yeah,' or a false start; the app places each cut against the "
+    "waveform so no neighbouring word is clipped and the pause around it closes to a natural beat. They are added to segments."))
+def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spellings: dict | None = None,
+               remove_words: list[dict] | None = None) -> dict:
     def go():
         if not ID.fullmatch(project_id or ""):
             raise ToolError("project_id must be the 32-hex project id")
@@ -1216,9 +1234,24 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
         if not done:
             raise ToolError("run start_edit for this project first and wait for it to finish (get_status)")
         edit = done[-1]["result"]
-        cuts = clean_cuts(segments, edit["duration_s"])
+        word_cuts = []
+        if remove_words:  # wizard-os#1078: language-level removals (Clips' tightening pass), placed by the app
+            words = [{"word": w[1], "start": w[2], "end": w[3]} for w in edit["words"]]
+            try:
+                env = artifact(edit["jobs"]["source_audio"], "energy.json")
+            except ToolError:
+                env = None
+            try:
+                word_cuts = word_removal_cuts(words, remove_words, edit["duration_s"], env)
+            except ValueError as e:
+                raise ToolError(str(e)) from None
+        asked = segments if isinstance(segments, list) else clean_cuts(segments, edit["duration_s"])  # plain shape error
+        cuts = clean_cuts(list(asked) + [{k: c[k] for k in ("start_s", "end_s", "reason")} for c in word_cuts],
+                          edit["duration_s"])
         keeps_from(cuts, edit["duration_s"])
         params = {"cuts": cuts, "duration_s": edit["duration_s"], "edit": edit, "base_url": base_url(ctx)}
+        if word_cuts:
+            params["word_cuts"] = word_cuts
         if caption_spellings is not None:
             params["caption_spellings"] = check_spellings(caption_spellings)
         with LOCK:
@@ -1226,6 +1259,7 @@ def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spel
                 raise ToolError("a run is already in progress for this project; call get_status(project_id)")
             run = start_run("apply_cuts", project_id, params, do_apply_cuts)
         return {"run_id": run["id"], "state": "running", "cuts": cuts,
+                **({"word_cuts": word_cuts} if remove_words else {}),
                 "next": f"Call get_status('{run['id']}') now and keep calling it until state is 'done' (each call waits up to ~55 s)."}
     return _result(go)
 

@@ -1,3 +1,30 @@
+# Release: 0.11.0 (Shorts play like scripted dialogue: tighter pauses, word removals, de-clicked splices)
+
+For humanitylabs-org/wizard-os#1078 (a bug fix, on for everyone). A Short kept its lead-ins, tag "right?"s, filler "like"s,
+false starts and most of its pauses: start_edit's proposal is rule-only, pauses under 0.5 s were never touched and a cut
+pause still kept 0.3 s or more, and every splice was a hard sample cut.
+
+- **Pauses.** Every measured-silent gap over 0.35 s (was 0.5 s) is proposed, cut down to a ~0.2 s beat: 0.1 s past each
+  audible word edge (`EDGE_GUARD_S` 0.15 -> 0.1; `TAIL_MARGIN_S` 0.1 unchanged), so word tails and onsets stay.
+- **Word removals.** `apply_cuts(project_id, segments, remove_words=[{first, last, reason}])` removes words by start_edit's
+  word index (at most 12 per entry, 200 entries). The app places each cut against the waveform exactly like its own
+  filler cuts (`editing.word_span_cut`: inside the neighbours, extended into the measured-quiet part of the gaps), so a
+  removed filler "like" or false start never clips a neighbour and the pause around it closes to the same beat. Word
+  alignment is only an estimate in connected speech (a removed "like" kept its "-ke"; a tag "right?" aligned 0.15 s late
+  kept "ri-"), so each edge follows the word's unbroken sound to its real onset/offset and then the quietest 10 ms dip
+  within 80 ms, never past a neighbour's middle. The answer lists them as `word_cuts`; the apply_cuts report adds
+  `removed_words_still_heard` (a removed word the re-transcribed edit still hears at its splice: a leftover fragment).
+- **Sound check.** A cut's speech-like sound outside aligned words is allowed up to the aligned length of the words the
+  cut removes (a misaligned first word's own sound is not untranscribed speech); everything else is as before. This is how Clips' tightening pass (Company Claude Opus) and the agent remove what
+  rules can't find; the app still never calls a model.
+- **De-click.** pcm-assemble fades the last and first 5 ms around every splice between two non-adjacent source spans
+  (`workflow.declick`, receipt `declick.json`); sample count and every other sample stay exactly as assembled.
+- **Guide and skill.** The house rules name the 0.35 s rule and `remove_words`, and say a project whose dialogue the app
+  that started it already locked (a finished apply_cuts run from Clips) keeps that cut: the agent reports it and asks only
+  about the motion plan.
+- Tests: `test_pause_over_035_s_is_shortened_to_a_beat_of_about_02_s`, `test_word_removals_are_placed_inside_neighbours_and_close_the_pause`,
+  `test_assembled_splices_get_a_short_declick_ramp`, `test_a_late_aligned_word_is_cut_from_its_real_onset_and_a_leftover_is_reported`.
+
 # Release: 0.10.1 (a render worker with no free slot never stalls a Short)
 
 For wizard-os#1025. In 0.8.0 to 0.10.0 a runner that kept asking for work with `free_slots: 0` (the Mac below its disk reserve,

@@ -5,7 +5,7 @@ name: DeFleur Video
 type: service
 category: app
 tags: [video]
-version: 0.10.1
+version: 0.11.0
 summary: "James' vertical-video workflow. It cuts, crops, adds motion graphics and captions."
 icon: icon.png
 license: MIT
