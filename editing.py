@@ -845,6 +845,68 @@ def _kept_mid(row, blocks):
     return None if best is None else source_to_edited((best[0] + best[1]) / 2, blocks)
 
 
+SPLICE_PAD_S = 1.0        # wizard-os#1175: a removed word is listened for in this much edited audio on each side of its splice
+SPLICE_MAX_WORDS = 4      # cuts removing at most this many words are word-level removals (a tag, a filler, a lead-in)
+SPLICE_MAX_WINDOWS = 8       # each is one short ASR stage job (DeFleur keeps at most 256 jobs, wizard-os#1108)
+
+
+def removed_by_cut(words, cuts, forced=None):
+    """[(cut, [word indexes])] for every cut that removes 1..SPLICE_MAX_WORDS words: a word belongs to the cut that holds
+    its aligned middle, or to the word cut that named it (`forced`: {index: cut}, apply_cuts(remove_words=...))."""
+    forced = forced or {}
+    out = []
+    for c in cuts:
+        a, b = float(c["start_s"]), float(c["end_s"])
+        idx = [i for i, w in enumerate(words) if _norm(w["word"]) and (forced.get(i) is c if i in forced
+                                                                         else a <= (float(w["start"]) + float(w["end"])) / 2 <= b)]
+        idx += [i for i, cut in forced.items() if cut is c and i not in idx]
+        if 1 <= len(idx) <= SPLICE_MAX_WORDS:
+            out.append((c, sorted(idx)))
+    return out
+
+
+def splice_windows(removals, blocks, edited_duration):
+    """Edited-time windows [start, end] around the splices of word-level removals (merged, capped), each listing the
+    removals it holds: [[start, end, [(cut, idx, splice_s)]]]. wizard-os#1175: a whole-edit ASR pass merges a short tag
+    like "right?" into its neighbours; whisper over a short window around the splice still hears it."""
+    rows = []
+    for c, idx in removals:
+        at = source_to_edited(float(c["end_s"]), blocks)
+        if at is None:
+            at = source_to_edited(float(c["start_s"]), blocks)
+        if at is None:
+            continue
+        rows.append((max(0.0, at - SPLICE_PAD_S), min(float(edited_duration), at + SPLICE_PAD_S), (c, idx, round(at, 3))))
+    wins = []
+    for lo, hi, item in sorted(rows, key=lambda r: r[0]):
+        if wins and lo <= wins[-1][1]:
+            wins[-1][1] = max(wins[-1][1], hi)
+            wins[-1][2].append(item)
+        else:
+            wins.append([lo, hi, [item]])
+    return [[round(a, 3), round(b, 3), items] for a, b, items in wins[:SPLICE_MAX_WINDOWS]]
+
+
+def splice_still_heard(window, words, kept, blocks, got_tokens):
+    """Rows for removed words a short-window ASR pass still hears: a removed token heard more often in the window than
+    the kept words placed in it say it should be. Same row shape as removed_still_heard, plus `basis`."""
+    a, b, items = window
+    heard = [t for t in map(_norm, got_tokens) if t]
+    expected = []
+    for k in kept:
+        s, e = source_to_edited(float(k["start"]), blocks), source_to_edited(float(k["end"]), blocks)
+        if s is not None and e is not None and e > a and s < b:  # any part of it in the window may be heard
+            expected.append(_norm(k["word"]))
+    out = []
+    for c, idx, at in items:
+        for tok in sorted({_norm(words[i]["word"]) for i in idx} - {""}):
+            if heard.count(tok) > expected.count(tok):
+                out.append({"word": tok, "words": [idx[0], idx[-1]], "source_cut": [c["start_s"], c["end_s"]],
+                            "edited_s": at, "basis": f"short-window re-check ({a:.2f}-{b:.2f} s of the edit)"})
+                break
+    return out
+
+
 def recheck_windows(lost_near, blocks, edited_duration):
     """Edited-time windows [start, end] for a focused second ASR opinion on near-cut lost words (merged, capped)."""
     wins = []

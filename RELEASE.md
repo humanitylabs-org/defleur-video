@@ -1,3 +1,21 @@
+# Release: 0.12.1 (a removed tag is listened for at its splice; a word asked to go is never a "lost" kept word)
+
+For humanitylabs-org/wizard-os#1175 (a bug fix, on for everyone). Trickster #4's fourth run kept both tag "right?"s
+although Clips counted one as cut: the aligner had squeezed the 0.35 s word to 0.16 s, the cut over that span left most of
+it, and the whole-edit re-transcription ran it into its neighbours, so nothing reported it. The other tag's cut, taken
+together with the "And" after it, was refused because that "And" (aligned late, past the cut placed on the waveform)
+counted as a kept word the edit had lost.
+
+- **Short-window re-check.** After every apply_cuts, each cut that removes 1-4 words (a tag, a filler, a lead-in, Clips'
+  plain looser cuts too) is listened to again: the edited audio 1 s either side of its splice goes through the
+  Transcriber on its own (windows merged, at most 8 per run). A removed word heard there more often than the kept words
+  placed in that window explain is reported in `removed_words_still_heard` (`basis: short-window re-check ...`), now also
+  for segment-only calls; every window is in `splice_checks` (window, ASR job, text, what was still heard).
+- **Asked-for words are removed.** A word named in `remove_words` counts as removed (never as a kept word lost near a
+  cut), wherever its alignment sits against the cut DeFleur placed on the waveform. Whether it is really gone is the
+  re-check's job.
+- Tests: `test_a_removed_tag_is_listened_for_on_a_short_window_at_its_splice`.
+
 # Release: 0.12.0 (a bust or statue is never the face a Short frames; captions can follow the caller's transcript)
 
 For humanitylabs-org/wizard-os#1128 (a bug fix, on for everyone). James's trickster #4 Short ended on 2.7 s of a marble

@@ -1578,6 +1578,40 @@ print(json.dumps(out))
         self.assertEqual([r["word"] for r in removed_still_heard(wc, words, kept, blocks, heard)], ["right"])
         self.assertEqual(removed_still_heard(wc, words, kept, blocks, [heard[0], heard[2]]), [])
 
+    def test_a_removed_tag_is_listened_for_on_a_short_window_at_its_splice(self):
+        """wizard-os#1175: on Company a cut over a 'right?' squeezed by alignment to 0.16 s (inside its 0.35 s of sound)
+        passed every check: the whole-edit ASR ran it into its neighbours. Each word-level cut's splice is listened to
+        again over a short window (whisper over 1 s each side), and a removed word heard there is still heard."""
+        from editing import removed_by_cut, splice_still_heard, splice_windows, SPLICE_PAD_S
+        words = [{"word": "about", "start": 24.2, "end": 24.5}, {"word": "you,", "start": 24.5, "end": 24.7},
+                 {"word": "right?", "start": 24.76, "end": 24.92}, {"word": "The", "start": 25.1, "end": 25.2},
+                 {"word": "other", "start": 25.2, "end": 25.5}, {"word": "um", "start": 27.0, "end": 27.2},
+                 {"word": "person", "start": 27.4, "end": 27.8}]
+        cuts = [{"start_s": 24.76, "end_s": 24.92, "reason": "tag ('right?')"},       # the squeezed loose cut
+                {"start_s": 26.9, "end_s": 27.3, "reason": "filler"},
+                {"start_s": 30.0, "end_s": 31.0, "reason": "long pause"}]               # removes no word: not checked
+        rem = removed_by_cut(words, cuts)
+        self.assertEqual([(c["reason"], idx) for c, idx in rem], [("tag ('right?')", [2]), ("filler", [5])])
+        blocks = [{"start_s": 0.0, "end_s": 24.76}, {"start_s": 24.92, "end_s": 26.9}, {"start_s": 27.3, "end_s": 30.0},
+                  {"start_s": 31.0, "end_s": 40.0}]
+        wins = splice_windows(rem, blocks, 39.0)
+        self.assertEqual(len(wins), 1)                                 # splices at 24.76 and 26.74 edited: one window
+        self.assertAlmostEqual(wins[0][0], 24.76 - SPLICE_PAD_S, places=3)
+        self.assertAlmostEqual(wins[0][1], 26.74 + SPLICE_PAD_S, places=3)
+        self.assertEqual(len(wins[0][2]), 2)
+        kept = [{"word": w["word"], "start": w["start"], "end": w["end"], "index": i} for i, w in enumerate(words) if i not in (2, 5)]
+        win = [w for w in wins if any(c["reason"].startswith("tag") for c, _i, _a in w[2])][0]
+        rows = splice_still_heard(win, words, kept, blocks, ["about", "you", "right?", "The", "other"])
+        self.assertEqual([(r["word"], r["words"], r["source_cut"]) for r in rows], [("right", [2, 2], [24.76, 24.92])])
+        self.assertIn("short-window", rows[0]["basis"])
+        self.assertEqual(splice_still_heard(win, words, kept, blocks, ["about", "you", "The", "other"]), [])
+        # a word cut named by remove_words belongs to its cut even when its alignment sits outside it
+        late = [{"start_s": 24.7, "end_s": 25.0, "reason": "tag"}]
+        moved = [dict(w) for w in words]
+        moved[2].update(start=25.0, end=25.08)
+        self.assertEqual(removed_by_cut(moved, late), [])
+        self.assertEqual([idx for _c, idx in removed_by_cut(moved, late, {2: late[0]})], [[2]])
+
     def test_an_early_aligned_removal_never_cuts_into_the_neighbours_vowel(self):
         """The tester's false start 'that's, it's like': alignment ended 'think' at 6.80 s while its vowel ran to 6.85 s, and
         the cut started inside it (clipping the 'k'). The cut now starts in the quiet gap; with no quiet point, the word stays."""
@@ -1986,7 +2020,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.0")
+        self.assertEqual(caps["version"], "0.12.1")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
