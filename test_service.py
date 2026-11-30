@@ -1986,7 +1986,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.0")
+        self.assertEqual(caps["version"], "0.12.1")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2502,6 +2502,82 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         self.assertIn("_referenced(ctx, value, words, mapped)", inspect.getsource(workflow._final_render))
         # the motion render burns the full capture's own timeline: it must carry the same caption words
         self.assertIn("_referenced(ctx, value, words, mapped, write=False)", inspect.getsource(workflow._motion_root))
+
+
+class OneTranscriptionAtATimeTests(unittest.TestCase):
+    """wizard-os#1151: two Shorts' ASR at once got the Transcriber OOM-killed on the 8 GB Company box. DeFleur sends one
+    transcription at a time, and a request the Transcriber dropped (killed, restarted) goes once more when it is back."""
+
+    def serve(self, drop_first=False):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        state = {"now": 0, "most": 0, "posts": 0}
+        guard = threading.Lock()
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, value):
+                data = json.dumps(value).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+
+            def do_GET(self):
+                self.reply({"data": [{"id": "Systran/faster-whisper-small"}]})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                with guard:
+                    state["posts"] += 1
+                    first = state["posts"] == 1
+                    state["now"] += 1
+                    state["most"] = max(state["most"], state["now"])
+                try:
+                    if drop_first and first:
+                        self.close_connection = True
+                        self.connection.shutdown(2)  # the Transcriber died mid-request
+                        return
+                    time.sleep(0.4)
+                    self.reply({"language": "en", "duration": 1.0, "text": "hi", "segments": [{"start": 0, "end": 1, "text": "hi"}],
+                                "words": [{"word": "hi", "start": 0.1, "end": 0.4}]})
+                finally:
+                    with guard:
+                        state["now"] -= 1
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        wav = Path(data) / "a.wav"
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\0\0" * 16000)
+        env = patch.dict(os.environ, {"TRANSCRIBER_URL": f"http://127.0.0.1:{server.server_port}", "VIDEO_DATA_DIR": data})
+        env.start()
+        self.addCleanup(env.stop)
+        return state, wav
+
+    def test_two_transcriptions_never_run_at_once(self):
+        import transcriber
+        state, wav = self.serve()
+        out = []
+        runs = [threading.Thread(target=lambda: out.append(transcriber.transcribe(wav, "en", time.monotonic() + 60)[0]))
+                for _ in range(3)]
+        for r in runs:
+            r.start()
+        for r in runs:
+            r.join(30)
+        self.assertEqual((len(out), state["posts"], state["most"]), (3, 3, 1))
+        self.assertTrue(any(r["provenance"]["waited_for_turn_s"] > 0.2 for r in out))
+
+    def test_a_dropped_request_is_sent_once_more(self):
+        import transcriber
+        state, wav = self.serve(drop_first=True)
+        receipt, _ = transcriber.transcribe(wav, "en", time.monotonic() + 60)
+        self.assertEqual(state["posts"], 2)
+        self.assertEqual(receipt["words"][0]["word"], "hi")
+        self.assertIn("retried_after", receipt["provenance"])
 
 
 if __name__ == "__main__":

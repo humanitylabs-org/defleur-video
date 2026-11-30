@@ -6,12 +6,15 @@ receipt schema of James DeFleur's asr.py, plus provenance fields.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
 import os
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from editing import Rejected
@@ -21,6 +24,56 @@ DEFAULT_MODEL = "Systran/faster-whisper-small"
 LIMITATION = "ASR can omit fillers or miss words; it is a navigation and scan input, not a complete editorial truth."
 INSTALL_HINT = ("Install the Transcriber app from the Wizard App Store on the same Runtipi host "
                 "(reachable as http://transcriber:8000), or set TRANSCRIBER_URL in this app's settings.")
+
+
+# One transcription at a time on this box (humanitylabs-org/wizard-os#1151): two Shorts' ASR at once in the Transcriber
+# (whisper small, CPU) got it OOM-killed on the 8 GB Company box with no swap. Every ASR stage takes this file lock
+# around its request; the others wait their turn (the wait counts against the stage's own wall time).
+LOCK_NAME = "transcriber.lock"
+RETRY_WAIT_S = 120   # after the Transcriber dropped a request (killed or restarted): how long to wait for it to answer again
+
+
+def lock_path() -> Path:
+    return Path(os.environ.get("VIDEO_DATA_DIR", "/data")) / LOCK_NAME
+
+
+@contextlib.contextmanager
+def one_at_a_time(deadline):
+    """Hold the box's Transcriber turn; yields the seconds spent waiting for it. Without a writable data folder (a
+    read-only test run) there is nothing to share it with, so no lock."""
+    started = time.monotonic()
+    try:
+        f = open(lock_path(), "a")
+    except OSError:
+        yield 0.0
+        return
+    with f:
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if deadline - time.monotonic() < 10:
+                    raise Rejected("waited for the Transcriber (another transcription was running) until the job "
+                                   "wall-time limit; run it again") from None
+                time.sleep(0.5)
+        try:
+            yield round(time.monotonic() - started, 3)
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _back(parsed, key, deadline) -> bool:
+    """True once the Transcriber answers /v1/models again (within RETRY_WAIT_S and the job's wall time)."""
+    end = min(deadline - 10, time.monotonic() + RETRY_WAIT_S)
+    while time.monotonic() < end:
+        try:
+            if _request(parsed, key, "GET", "/v1/models", timeout=5)[0] == 200:
+                return True
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(2)
+    return False
 
 
 def config():
@@ -96,17 +149,26 @@ def transcribe(wav, language, deadline, prompt=""):
     body = b"".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields)
     body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
              "Content-Type: audio/wav\r\n\r\n").encode() + audio + f"\r\n--{boundary}--\r\n".encode()
-    remaining = deadline - time.monotonic()
-    if remaining < 5:
-        raise Rejected("job wall-time limit before transcription")
-    requested_at = time.time()
-    started = time.monotonic()
-    try:
-        code, data = _request(parsed, key, "POST", "/v1/audio/transcriptions", body,
-                              {"Content-Type": f"multipart/form-data; boundary={boundary}"}, timeout=remaining)
-    except (OSError, http.client.HTTPException) as exc:
-        raise Rejected(f"Transcriber request failed ({type(exc).__name__}); check the Transcriber app is running")
-    seconds = round(time.monotonic() - started, 3)
+    retried = None
+    with one_at_a_time(deadline) as waited:
+        remaining = deadline - time.monotonic()
+        if remaining < 5:
+            raise Rejected("job wall-time limit before transcription")
+        requested_at = time.time()
+        started = time.monotonic()
+        for attempt in (1, 2):
+            try:
+                code, data = _request(parsed, key, "POST", "/v1/audio/transcriptions", body,
+                                      {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                                      timeout=max(5.0, deadline - time.monotonic()))
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                # A request the Transcriber dropped (it was killed or restarted) is sent once more when it answers again.
+                if attempt == 2 or isinstance(exc, TimeoutError) or not _back(parsed, key, deadline):
+                    raise Rejected(f"Transcriber request failed ({type(exc).__name__}); check the Transcriber app is running")
+                retried = type(exc).__name__
+                started = time.monotonic()
+        seconds = round(time.monotonic() - started, 3)
     if code != 200:
         raise Rejected(f"Transcriber HTTP {code}: {data[:200].decode(errors='replace')}")
     try:
@@ -141,6 +203,7 @@ def transcribe(wav, language, deadline, prompt=""):
                        "endpoint": "/v1/audio/transcriptions", "response_format": "verbose_json",
                        "timestamp_granularities": ["word", "segment"], "temperature": 0,
                        **({"prompt": prompt} if prompt else {}),
+                       "waited_for_turn_s": waited, **({"retried_after": retried} if retried else {}),
                        "note": "Replaces asr.py's local faster-whisper call (beam_size=5, vad_filter=True) with the shared Transcriber; decoding options are the Transcriber's."},
     }
     return receipt, raw

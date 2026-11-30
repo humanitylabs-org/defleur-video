@@ -1,3 +1,17 @@
+# Release: 0.12.1 (one transcription at a time, so the Transcriber is never run out of memory)
+
+For humanitylabs-org/wizard-os#1151 (a bug fix, on for everyone). James started six Shorts at once on the Company box
+(8 GB, no swap): two of them sent their speech to the Transcriber at the same moment and the kernel killed it (OOM) at
+13:22:38Z, failing both.
+
+- **One transcription at a time.** Every ASR stage (start_edit, the cut checks of apply_cuts, the final check) takes a
+  file lock (`/data/transcriber.lock`) around its Transcriber request; the others wait their turn inside their own stage
+  wall time. The receipt says how long it waited (`provenance.waited_for_turn_s`).
+- **A dropped request goes once more.** When the Transcriber drops a request (killed or restarted), the stage waits up
+  to 2 min for it to answer `/v1/models` again and sends the request once more (`provenance.retried_after`); a timeout
+  is never retried.
+- Tests: `OneTranscriptionAtATimeTests` (three at once reach the Transcriber one by one; a dropped request is sent again).
+
 # Release: 0.12.0 (a bust or statue is never the face a Short frames; captions can follow the caller's transcript)
 
 For humanitylabs-org/wizard-os#1128 (a bug fix, on for everyone). James's trickster #4 Short ended on 2.7 s of a marble
