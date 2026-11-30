@@ -1,3 +1,27 @@
+# Release: 0.12.0 (a bust or statue is never the face a Short frames; captions can follow the caller's transcript)
+
+For humanitylabs-org/wizard-os#1128 (a bug fix, on for everyone). James's trickster #4 Short ended on 2.7 s of a marble
+bust: the face audit took every YuNet detection as a person (19 of 19 samples "detected" the statue), so the crop
+framed it and the audit passed. Its captions read "IS IT COHERENT? WHAT'S THE WORLD" for the spoken "coherent with the
+world": the burned captions came only from the box recogniser's re-transcription of the edited audio.
+
+- **Live faces only.** `face_audit.py` keeps a small grey copy of every sampled frame and drops a face that sits in the
+  same place (box overlap >= 0.6) in at least 3 samples within 8 s with a median change under 2 grey levels between
+  consecutive sightings (same face region compared in both frames, so detector jitter is not movement; a centre or size
+  change of 10% of the face width is a move). On real interview footage a person's median change is 7-25 and a still bust
+  on the same footage 0. Ignored faces are drawn grey on the evidence image and counted per setup
+  (`still_faces_ignored`); the audit says `live_faces_only: true` (also in preview_framing). A kept segment with no live
+  face at all is its own setup and fails ("no live face found"), instead of riding on its neighbour's crop, so the
+  caller can frame another person or cover it with a visual. The render's crop uses the same audit.
+- **Caption words.** `render_final(options.caption_words=[{word, start_s, end_s}])` (source seconds of the project's
+  file, optional, no switch): the kept reference words are mapped through the edit map; where the edited-audio
+  transcript disagrees with them on a short run (<= 6 words each side, within 0.6 s), the captions show the reference
+  words inside the heard run's time span, and matching words take the reference's punctuation. Timing always stays the
+  edited audio's; caption spellings still apply after it; the delivery gate is unchanged. Receipt `caption-reference.json`,
+  result `captions.reference.replaced`.
+- Tests: `LiveFacesAndCaptionWordsTests` (a still bust is ignored and a talking face never is; seen twice is not enough;
+  a misheard run is replaced, cut words never come back, far or long disagreements stay as heard).
+
 # Release: 0.11.0 (Shorts play like scripted dialogue: tighter pauses, word removals, de-clicked splices)
 
 For humanitylabs-org/wizard-os#1078 (a bug fix, on for everyone). A Short kept its lead-ins, tag "right?"s, filler "like"s,

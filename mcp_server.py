@@ -26,7 +26,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # run with -I: make the app's pure helpers importable
 from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard, edge_in_sound,  # noqa: E402,F401
                      cut_regions, cut_sound_check, delivery_word_review, diff_words, edit_word_review,
-                     recheck_result, recheck_windows, parse_caption_spellings, parse_vocabulary)
+                     recheck_result, recheck_windows, parse_caption_spellings, parse_vocabulary, parse_caption_words)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -849,10 +849,14 @@ def do_preview_framing(run: dict) -> dict:
     dl = lambda n: f"{base}/v1/jobs/{crop['id']}/stage-artifacts/{n}"
     return {"project_id": run["project"], "framing": run["params"].get("framing") or {},
             "setups": [{**{k: s[k] for k in ("setup", "segments", "crop", "zoom", "detected", "samples", "pass", "flags")},
+                        "still_faces_ignored": int(s.get("still_faces_ignored") or 0),
                         "evidence_image": dl(f"{s['setup']}-crop.png")} for s in cs["setups"]],
+            # wizard-os#1128: only faces that move count; a bust, statue or picture on the set is never framed.
+            "live_faces_only": bool(cs.get("live_faces_only")),
             "face_inside_crop_all_samples": cs["pass"], "flags": cs["flags"], "crop_job": crop["id"],
             "face_audit_json": dl("face-audit.json"), "crop_ledger_json": dl("crop-ledger.json"),
-            "next": ("Look at each evidence_image (green = fixed crop, red = detected faces, yellow = caption band). If a two-person "
+            "next": ("Look at each evidence_image (green = fixed crop, red = detected live faces, grey = still faces ignored "
+                     "(a bust, statue or picture), yellow = caption band). If a two-person "
                      "segment frames the wrong person, call preview_framing again with framing.targets for that kept-segment index. "
                      "Pass the same framing to capture_motion / render_final.")}
 
@@ -909,6 +913,8 @@ def do_render_final(run: dict) -> dict:
             body["preset_job"] = preset["id"]
     if run["params"].get("caption_spellings"):
         body["caption_spellings"] = run["params"]["caption_spellings"]
+    if run["params"].get("caption_words"):
+        body["caption_words"] = run["params"]["caption_words"]
     render = stage(run, "final-render", body, wait_s=14500)
     lang = run["params"]["language"]
     fasr = stage(run, "asr", {"audio_job": render["id"], "language": lang, **vocab(run["params"])})
@@ -1414,15 +1420,23 @@ def capture_motion(project_id: str, mode: str, ctx: Context, framing: dict | Non
     "framing is used). A project started with a style: 'slots' carries the approved text for its slots (e.g. {'title': ..., "
     "'tagline': ...}); a window-layout style needs no capture_motion proof (the app draws its inserts after submit_motion)."
     " {'caption_spellings': {\"heard words\": \"Right Spelling\"}} (only with the owner's caption-spellings "
-    "switch on) fixes misheard names in the burned captions, as in apply_cuts, and replaces apply_cuts' list."))
+    "switch on) fixes misheard names in the burned captions, as in apply_cuts, and replaces apply_cuts' list."
+    " {'caption_words': [{word, start_s, end_s}]} (optional, source seconds of this project's file): your own transcript of "
+    "the speech; where the edited-audio recogniser misheard a short run, the burned captions show these words instead "
+    "(timing stays the edited audio's)."))
 def render_final(project_id: str, ctx: Context, options: dict | None = None) -> dict:
     def go():
         if not ID.fullmatch(project_id or ""):
             raise ToolError("project_id must be the 32-hex project id")
         opts = options or {}
-        if not isinstance(opts, dict) or set(opts) - {"motion", "framing", "plain_reason", "caption_spellings", "slots"}:
-            raise ToolError("options may contain only 'motion' (bool), 'framing' (object), 'plain_reason' (text) and 'slots' (style text)"
+        if not isinstance(opts, dict) or set(opts) - {"motion", "framing", "plain_reason", "caption_spellings", "slots", "caption_words"}:
+            raise ToolError("options may contain only 'motion' (bool), 'framing' (object), 'plain_reason' (text), 'slots' (style "
+                            "text) and 'caption_words' (reference transcript)"
                             + (" and 'caption_spellings' (object)" if spellings_on() else ""))
+        try:
+            caption_words = parse_caption_words(opts.get("caption_words"))
+        except ValueError as e:
+            raise ToolError(str(e)) from None
         if "caption_spellings" in opts and not spellings_on():
             raise ToolError("options may contain only 'motion' (bool), 'framing' (object) and 'plain_reason' (text); "
                             + SPELLINGS_OFF)
@@ -1457,6 +1471,8 @@ def render_final(project_id: str, ctx: Context, options: dict | None = None) -> 
         if spellings is None and cut["params"].get("caption_spellings") is not None and spellings_on():
             spellings = cut["params"]["caption_spellings"]
         extra = {"caption_spellings": spellings} if spellings is not None else {}
+        if caption_words:
+            extra["caption_words"] = caption_words
         if cut["params"]["edit"].get("vocabulary") and spellings_on():
             extra["vocabulary"] = cut["params"]["edit"]["vocabulary"]
         with LOCK:

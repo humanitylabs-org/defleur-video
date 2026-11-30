@@ -42,6 +42,12 @@ this full edit, in James' house style, with no style questions.
   `caption_spellings: {"pug wudgies": "Pukwudgies", "novair|nover": "Novaire"}` in `apply_cuts` or `render_final` options
   ('|' = alternatives; case and punctuation are ignored; it may join words split across caption chunks). Check
   `captions.spellings` in the render report: `unmatched` patterns were not heard anywhere.
+- **Caption text from your transcript.** When the app that started the project has its own transcript of the speech (source
+  seconds of the imported file), pass it as `render_final(options={'caption_words': [{word, start_s, end_s}]})`: where the
+  recogniser misheard a short run of the edited audio, the captions show your words (`captions.reference.replaced`).
+- **Only live faces are framed.** A bust, statue or picture on the set (a face that never moves) is ignored by the face
+  audit; a kept segment with no live face fails preview_framing ("no live face found"): frame the visible person with
+  framing.targets or cover that segment with a beat.
 - **Visuals are full-frame storytelling, not a dashboard.** Each beat owns the whole 1080x1920 canvas (full-bleed background,
   illustration or diagram scaled to fill), then cuts back to the speaker full-frame. Never shrink the speaker into a corner tile or
   park one split-screen layout over most of the video. Speaker-only stretches between beats are part of the rhythm.

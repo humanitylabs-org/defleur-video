@@ -1986,7 +1986,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.11.0")
+        self.assertEqual(caps["version"], "0.12.0")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2415,6 +2415,90 @@ print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.
         house = self.stage(pid, "final-render", base)
         self.assertNotIn("style", house["result"]["summary"])
         self.assertNotIn("layout-ledger.json", {a["name"] for a in house["result"]["artifacts"]})
+
+
+class LiveFacesAndCaptionWordsTests(unittest.TestCase):
+    """wizard-os#1128: trickster #4 ended on a marble bust (the face audit counted the statue as a face, 19/19 samples),
+    and its captions read "IS IT COHERENT? WHAT'S THE WORLD" for the spoken "coherent with the world"."""
+
+    def test_a_face_that_never_moves_is_not_a_person(self):
+        code = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import face_audit
+rng = np.random.default_rng(1128)
+W = 1920
+bust, person = [100.0, 300.0, 80.0, 110.0], [900.0, 200.0, 200.0, 260.0]
+base = rng.uniform(0, 255, (270, 480)).astype("float32")
+found, greys, times = {}, {}, {}
+k = face_audit.GREY_WIDTH / W
+for n in range(8):
+    f = n * 12
+    g = base.copy()
+    y0, x0 = int(person[1] * k), int(person[0] * k)
+    g[y0:y0 + 70, x0:x0 + 50] = rng.uniform(0, 255, (70, 50))   # the person talks: their face changes every sample
+    g += rng.normal(0, 0.4, g.shape).astype("float32")          # the bust's pixels only carry codec-like noise
+    jitter = 0.4 * (n % 2)                                      # the detector's own box jitter is not movement
+    found[f] = [person + [0.9], [bust[0] + jitter, bust[1], bust[2] - jitter, bust[3], 0.9]]
+    greys[f], times[f] = g, f / 24
+still = face_audit.still_faces(found, greys, times, W)
+two = {f: found[f] for f in list(found)[:2]}
+moved = {f: [[bust[0] + 10 * (i % 2), bust[1], bust[2], bust[3], 0.9]] for i, f in enumerate(found)}
+print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
+                  "two": sorted(face_audit.still_faces(two, greys, times, W)),
+                  "moved": sorted(face_audit.still_faces(moved, {f: base for f in found}, times, W))}))
+"""
+        py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else sys.executable
+        out = subprocess.run([py, "-I", "-c", code, str(Path(__file__).resolve().parent)], capture_output=True, text=True)
+        if out.returncode and "No module named" in out.stderr:
+            self.skipTest("numpy/OpenCV not installed in this Python")
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(r["bust"], r["still"])  # every bust sighting, never the person
+        self.assertEqual([], r["two"])           # seen only twice in one place: too little to call it still
+        self.assertEqual([], r["moved"])         # a real move of the whole face counts
+
+    def test_face_audit_drops_still_faces_and_gives_a_faceless_segment_its_own_failing_setup(self):
+        import inspect
+        import face_audit
+        src = inspect.getsource(face_audit.main)
+        for must in ("still_faces(found, greys", "still_faces_ignored", "no live face found", '"live_faces_only": True',
+                     "bool(seg_boxes[k]) != bool(seg_boxes[current[-1]])"):
+            self.assertIn(must, src)
+
+    def test_caption_words_fix_a_misheard_run_and_keep_the_edited_timing(self):
+        from editing import Rejected, map_caption_words, parse_caption_words, reconcile_caption_words
+        heard = [{"word": w, "start": round(1 + i * 0.4, 3), "end": round(1.3 + i * 0.4, 3)}
+                 for i, w in enumerate("is it coherent? what's the world, and that's where it gets fun".split())]
+        # the reference transcript in SOURCE seconds; the cut removed 6.3-7.0 s ("right?") and the edit starts at 2.0 s
+        ref_src = [{"word": w, "start_s": round(3 + i * 0.4, 3), "end_s": round(3.3 + i * 0.4, 3)}
+                   for i, w in enumerate("Is it coherent with the world? And that's".split())]
+        ref_src.append({"word": "right?", "start_s": 6.4, "end_s": 6.8})
+        ref_src += [{"word": w, "start_s": round(7.2 + i * 0.4, 3), "end_s": round(7.5 + i * 0.4, 3)}
+                    for i, w in enumerate("where it gets fun.".split())]
+        segments = [{"start_s": 2.0, "end_s": 6.3, "output_start": 0.0}, {"start_s": 7.0, "end_s": 12.0, "output_start": 4.3}]
+        ref = map_caption_words(parse_caption_words(ref_src), segments)
+        self.assertNotIn("right?", [w["word"] for w in ref])  # cut words never come back
+        fixed, report = reconcile_caption_words(heard, ref)
+        self.assertEqual("Is it coherent with the world? And that's where it gets fun.", " ".join(w["word"] for w in fixed))
+        self.assertEqual([{"heard": "what's", "caption": "with", "edited_start_s": 2.2, "edited_end_s": 2.5}], report["replaced"])
+        self.assertEqual([w["start"] for w in heard], [w["start"] for w in fixed])  # timing from the edited audio
+        # a run far away in time, or a long disagreement, is left as heard
+        far = [{**w, "start": w["start"] + 30, "end": w["end"] + 30} for w in ref]
+        self.assertEqual(["is", "it", "coherent?", "what's"], [w["word"] for w in reconcile_caption_words(heard, far)[0]][:4])
+        for bad in ([{"word": "x", "start_s": 2, "end_s": 1}], [{"word": "", "start_s": 0, "end_s": 1}], {"w": 1},
+                    [{"word": "x", "start_s": 0, "end_s": 1, "extra": 1}]):
+            with self.assertRaises(Rejected):
+                parse_caption_words(bad)
+
+    def test_render_final_takes_caption_words_into_the_final_render_stage(self):
+        import inspect
+        import workflow
+        server = (Path(__file__).resolve().parent / "mcp_server.py").read_text()  # needs the venv's mcp to import
+        self.assertIn('"caption_words"}', server)
+        self.assertIn('body["caption_words"] = run["params"]["caption_words"]', server)
+        self.assertIn("_referenced(ctx, value, words, mapped)", inspect.getsource(workflow._final_render))
 
 
 if __name__ == "__main__":

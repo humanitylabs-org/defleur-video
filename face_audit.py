@@ -12,6 +12,15 @@ caption band. With no face at all the crop is centered and flagged.
 Outputs in OUT: crop-ledger.json, face-audit.json, face-audit-setup-<k>.json,
 setup-<k>-crop.png. Evidence for review; not a perceptual judgement.
 
+Only live faces count (wizard-os#1128): a face that sits still in the same place across the sampled frames (a
+marble bust, a statue, a poster or a painting on the set) is not a person, so it is neither framed nor counted as
+"detected". A face is still when it is seen at least STILL_MIN_SEEN times in the same place (box overlap >= STILL_IOU)
+within STILL_WINDOW_S and the median change between consecutive sightings is under STILL_PATCH_DIFF (mean grey
+difference of the same face region in the two frames; a centre or size change >= STILL_SHIFT of the face width is a
+move). The detector's own box jitter of a few pixels is not movement. Measured on real interview footage: a person's
+median change is 7-25, a still bust overlaid on the same footage 0.
+A face seen fewer times is kept.
+
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
 named segments. A change of target always starts a new fixed-crop setup.
@@ -30,6 +39,11 @@ SCORE = 0.6
 MARGIN = 0.15          # fraction of the face box kept clear on every side
 ZOOMS = (1.0, 0.92, 0.85, 0.78)
 FACE_TOP = 0.36        # preferred face-center height in the crop (fraction of crop height)
+STILL_IOU = 0.6        # same place: box overlap (intersection over union)
+STILL_WINDOW_S = 8.0   # sightings compared within this many seconds of each other
+STILL_MIN_SEEN = 3     # a face must be seen this often in one place before it can be called still
+STILL_SHIFT = 0.1      # centre or size change, as a fraction of the face width, that counts as movement by itself
+STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region that counts as movement
 
 
 def even(v: float) -> int:
@@ -67,6 +81,70 @@ def decode_frames(source: Path, indices: list[int], width: int, height: int, out
         p.stdout.close()
         if p.wait() != 0:
             raise SystemExit("ffmpeg failed while sampling frames")
+
+
+def _iou(a, b) -> float:
+    ax1, ay1, bx1, by1 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
+    iw, ih = min(ax1, bx1) - max(a[0], b[0]), min(ay1, by1) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    inter = iw * ih
+    return inter / (a[2] * a[3] + b[2] * b[3] - inter)
+
+
+GREY_WIDTH = 480         # each sampled frame is kept as a small grey image to compare faces between samples
+
+
+def grey_frame(img):
+    import cv2
+    h = even(img.shape[0] * GREY_WIDTH / img.shape[1])
+    return cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (GREY_WIDTH, h), interpolation=cv2.INTER_AREA).astype("float32")
+
+
+def region_diff(ga, gb, box, width) -> float | None:
+    """Mean grey-level difference of the SAME face region (box in source px, source width `width`) in two frames, or
+    None when the region is too small. One fixed region for both frames, so detector jitter never counts as movement."""
+    k = GREY_WIDTH / width
+    x0, y0 = max(0, int(box[0] * k)), max(0, int(box[1] * k))
+    x1, y1 = min(ga.shape[1], int((box[0] + box[2]) * k) + 1), min(ga.shape[0], int((box[1] + box[3]) * k) + 1)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    return float(abs(ga[y0:y1, x0:x1] - gb[y0:y1, x0:x1]).mean())
+
+
+def change(a, b, diff) -> float:
+    """How much a face changed between two sightings in the same place: the mean grey difference of its region, or
+    infinity for a real move (centre or size change >= STILL_SHIFT of its width) or when the pixels can't be compared."""
+    w = max(1.0, (a[2] + b[2]) / 2)
+    shift = max(abs((a[0] + a[2] / 2) - (b[0] + b[2] / 2)), abs((a[1] + a[3] / 2) - (b[1] + b[3] / 2))) / w
+    if shift >= STILL_SHIFT or abs(a[2] - b[2]) / w >= STILL_SHIFT or diff is None:
+        return float("inf")
+    return diff
+
+
+def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
+    """{(frame index, row index)} of faces that never move: seen >= STILL_MIN_SEEN times in one place within
+    STILL_WINDOW_S whose median change between consecutive sightings is under STILL_PATCH_DIFF. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
+    frames = sorted(found)
+    out = set()
+    for f in frames:
+        for i, row in enumerate(found[f]):
+            same = [(f, i)]
+            for g in frames:
+                if g == f or abs(times[g] - times[f]) > STILL_WINDOW_S:
+                    continue
+                k = max(range(len(found[g])), key=lambda j: _iou(row, found[g][j]), default=None)
+                if k is not None and _iou(row, found[g][k]) >= STILL_IOU:
+                    same.append((g, k))
+            if len(same) < STILL_MIN_SEEN:
+                continue
+            # Consecutive sightings in time; the median change, so one noisy frame (a keyframe, a flash) decides nothing.
+            same.sort()
+            changes = sorted(change(found[a][i_a], found[b][i_b], region_diff(greys[a], greys[b], found[a][i_a], width))
+                             for (a, i_a), (b, i_b) in zip(same, same[1:]))
+            if changes[len(changes) // 2] < STILL_PATCH_DIFF:
+                out.add((f, i))
+    return out
 
 
 def plan_crop(boxes, width, height, aspect, cap_frac):
@@ -140,7 +218,7 @@ def main() -> None:
     wanted = sorted({f for _, f in samples})
     scale = W / DETECT_WIDTH
     detector = None
-    found, thumbs = {}, {}
+    found, thumbs, greys = {}, {}, {}
     for index, img in decode_frames(a.source, wanted, W, H, DETECT_WIDTH):
         if detector is None:
             detector = cv2.FaceDetectorYN.create(str(a.model), "", (img.shape[1], img.shape[0]), SCORE)
@@ -148,10 +226,16 @@ def main() -> None:
         rows = [] if faces is None else sorted(([float(v) * scale for v in f[:4]] + [float(f[14])] for f in faces),
                                                key=lambda r: -r[2] * r[3])
         found[index] = rows
+        if rows:
+            greys[index] = grey_frame(img)
         if len(thumbs) < 64:
             thumbs[index] = img
     if len(found) != len(wanted):
         raise SystemExit(f"sampled {len(found)} of {len(wanted)} frames")
+    # wizard-os#1128: a bust or statue is never the face a Short frames.
+    still = still_faces(found, greys, {f: f / float(fps) for f in found}, W)
+    ignored = {f: [r for i, r in enumerate(found[f]) if (f, i) in still] for f in found}
+    found = {f: [r for i, r in enumerate(found[f]) if (f, i) not in still] for f in found}
     def choose(k, faces):
         """The face this segment frames: the largest (default), or the operator's per-segment speaker choice."""
         mode = targets.get(k, "largest")
@@ -173,6 +257,9 @@ def main() -> None:
         trial = current + [k]
         boxes = [b for j in trial for b in seg_boxes[j]]
         forced = k in breaks or (current and targets.get(k, "largest") != targets.get(current[-1], "largest"))
+        # wizard-os#1128: a kept segment with no live face at all (only a bust, or nobody) is its own setup, so it fails
+        # the audit instead of riding on its neighbour's crop.
+        forced = forced or (current and bool(seg_boxes[k]) != bool(seg_boxes[current[-1]]))
         if current and (forced or not plan_crop(boxes, W, H, aspect, cap_frac)[2] and plan_crop([b for j in current for b in seg_boxes[j]], W, H, aspect, cap_frac)[2]):
             setups.append(current); current = [k]
         else:
@@ -180,7 +267,7 @@ def main() -> None:
     setups.append(current)
     ledger = {"source_mode": "cfr", "canvas": [cw_out, ch_out], "source_size": [W, H], "ranges": [], "fullscreen_exceptions": [],
               "detector": "OpenCV FaceDetectorYN (YuNet 2023mar, opencv_zoo, MIT)", "policy": "fixed crop per setup; no detector-driven motion"}
-    summary = {"setups": [], "samples": len(samples), "pass": True, "flags": []}
+    summary = {"setups": [], "samples": len(samples), "pass": True, "flags": [], "live_faces_only": True}
     for sid, members in enumerate(setups):
         boxes = [b for j in members for b in seg_boxes[j]]
         crop, zoom, feasible = plan_crop(boxes, W, H, aspect, cap_frac)
@@ -191,6 +278,8 @@ def main() -> None:
                 continue
             faces = face(k, f)
             row = {"segment": k, "target": targets.get(k, "largest"), "source_frame": f, "source_s": round(f / float(fps), 3), "faces": len(faces)}
+            if ignored.get(f):
+                row["still_faces_ignored"] = [[round(v, 1) for v in r[:4]] for r in ignored[f]]
             if faces:
                 inside, clear = judge(faces[0][:4], crop, cap_frac)
                 row.update({"box": [round(v, 1) for v in faces[0][:4]], "score": round(faces[0][4], 3), "inside_crop_with_margin": inside,
@@ -204,9 +293,13 @@ def main() -> None:
                     depth.append((y0 + h0 + MARGIN * h0 - (crop[1] + crop[3] * cap_frac)) * scale)
             rows.append(row)
         detected = sum(1 for r in rows if r["faces"])
+        stills = sum(1 for r in rows if r.get("still_faces_ignored"))
         flags = []
         if not detected:
-            flags.append("no face found: centered crop")
+            flags.append("no live face found: centered crop" + (f" (a face that never moves, like a bust or statue, was seen in "
+                                                               f"{stills} of {len(rows)} samples and ignored)" if stills else ""))
+        elif stills:
+            flags.append(f"a face that never moves (a bust, statue or picture) was ignored in {stills} of {len(rows)} samples")
         if edge:
             flags.append(f"{edge} of {detected} sampled face(s) within the {int(MARGIN * 100)}% safety margin of the crop edge")
         if band:
@@ -220,10 +313,12 @@ def main() -> None:
             flags.append(f"crop zoomed to {zoom:.2f} of full height to keep the face above the captions")
         passed = bool(detected) and not bad and feasible
         audit = {"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": rows, "detected": detected,
+                 "still_faces_ignored": stills,
                  "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags, "margin_fraction": MARGIN, "caption_band_top_fraction": round(cap_frac, 4),
-                 "scope": "Sampled-frame face containment; a face missed by the detector is not audited."}
+                 "scope": "Sampled-frame face containment of live faces; a face missed by the detector is not audited, and a "
+                          "face that never moves between samples (a bust, statue or picture) is not a person."}
         (a.out / f"face-audit-setup-{sid}.json").write_text(json.dumps(audit, indent=2))
         for k in members:
             s = segments[k]
@@ -241,9 +336,11 @@ def main() -> None:
             cv2.line(img, (int(x * s_), band), (int((x + w) * s_), band), (0, 220, 255), 2)
             for fx, fy, fw, fh, _ in found[pick]:
                 cv2.rectangle(img, (int(fx * s_), int(fy * s_)), (int((fx + fw) * s_), int((fy + fh) * s_)), (0, 0, 255), 2)
+            for fx, fy, fw, fh, _ in ignored.get(pick) or []:  # still faces (bust, statue): grey
+                cv2.rectangle(img, (int(fx * s_), int(fy * s_)), (int((fx + fw) * s_), int((fy + fh) * s_)), (128, 128, 128), 2)
             cv2.imwrite(str(a.out / f"setup-{sid}-crop.png"), img)
         summary["setups"].append({"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": len(rows),
-                                  "detected": detected, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
+                                  "detected": detected, "still_faces_ignored": stills, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags})
         summary["pass"] = summary["pass"] and passed
