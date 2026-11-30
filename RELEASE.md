@@ -1,3 +1,29 @@
+# Release: 0.12.1 (tags with no quiet point are cut; a removed tag is listened for at its splice; a held ending fits the timeline)
+
+For humanitylabs-org/wizard-os#1175 (a bug fix, on for everyone). Trickster #4's fourth run kept both tag "right?"s
+although Clips counted one as cut: the aligner had squeezed the 0.35 s word to 0.16 s, the cut over that span left most of
+it, and the whole-edit re-transcription ran it into its neighbours, so nothing reported it. The other tag's cut, taken
+together with the "And" after it, was refused because that "And" (aligned late, past the cut placed on the waveform)
+counted as a kept word the edit had lost.
+
+- **Short-window re-check.** After every apply_cuts, each cut that removes 1-4 words (a tag, a filler, a lead-in, Clips'
+  plain looser cuts too) is listened to again: the edited audio 1 s either side of its splice goes through the
+  Transcriber on its own (windows merged, at most 8 per run). A removed word heard there more often than the kept words
+  placed in that window explain is reported in `removed_words_still_heard` (`basis: short-window re-check ...`), now also
+  for segment-only calls; every window is in `splice_checks` (window, ASR job, text, what was still heard).
+- **No quiet point: a hard cut, not a kept word.** A `remove_words` word run into its neighbours with no quiet point
+  was skipped (`word_cuts_skipped`, the word stayed). The caller asked for it to go, so it is now cut hard over where
+  its sound can be: its aligned span widened by up to 0.25 s (an aligner can squeeze a 0.35 s "right?" to 0.16 s), never
+  into the neighbours' aligned spans, the splice de-clicked like every splice. The row says `no_quiet_point`. A
+  neighbour it clipped shows in the dialogue gate; a leftover in the re-check.
+- **A plan held to the reported end fits.** apply_cuts reports the edit's length rounded to 1 ms (44.039 s for
+  44.038667 s); a beat or insert ending up to 1 ms past the real end is moved onto it instead of failing the capture.
+- **Asked-for words are removed.** A word named in `remove_words` counts as removed (never as a kept word lost near a
+  cut), wherever its alignment sits against the cut DeFleur placed on the waveform. Whether it is really gone is the
+  re-check's job.
+- Tests: `test_a_removed_tag_is_listened_for_on_a_short_window_at_its_splice`,
+  `test_an_insert_held_to_the_reported_end_is_inside_the_timeline`, `test_an_early_aligned_removal_never_cuts_into_the_neighbours_vowel`.
+
 # Release: 0.12.0 (a bust or statue is never the face a Short frames; captions can follow the caller's transcript)
 
 For humanitylabs-org/wizard-os#1128 (a bug fix, on for everyone). James's trickster #4 Short ended on 2.7 s of a marble

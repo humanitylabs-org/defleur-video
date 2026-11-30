@@ -26,7 +26,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # run with -I: make the app's pure helpers importable
 from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard, edge_in_sound,  # noqa: E402,F401
                      cut_regions, cut_sound_check, delivery_word_review, diff_words, edit_word_review,
-                     recheck_result, recheck_windows, parse_caption_spellings, parse_vocabulary, parse_caption_words)
+                     recheck_result, recheck_windows, removed_by_cut, splice_windows, splice_still_heard,
+                     parse_caption_spellings, parse_vocabulary, parse_caption_words)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -671,6 +672,19 @@ def do_apply_cuts(run: dict) -> dict:
     # Regions come from the assembled (sample-exact) segments, the same list the audio was built from.
     blocks = artifact(asm["id"], "edit-map.json")["segments"]
     regions, removed, kept_words = cut_regions(words, blocks, duration, timed=True)
+    # wizard-os#1175: a word the caller asked to remove (remove_words) is removed, wherever its alignment says it sits.
+    # The cut is placed on the waveform, and a word aligned late (an "And" run into the "right?" before it) can sit
+    # mostly past the cut's end: counting it as a kept word the edit lost made Clips refuse the cut. A removed word
+    # that is still heard is reported by removed_words_still_heard instead.
+    named = {}
+    for wc in run["params"].get("word_cuts") or []:
+        home = next((c for c in cuts if c["start_s"] - 1e-6 <= float(wc["start_s"]) and float(wc["end_s"]) <= c["end_s"] + 1e-6), None)
+        for i in range(int(wc["words"][0]), int(wc["words"][1]) + 1):
+            if home is not None:
+                named[i] = home
+    if named:
+        removed += [k["word"] for k in kept_words if k["index"] in named]
+        kept_words = [k for k in kept_words if k["index"] not in named]
     audit = stage(run, "speech-cut-audit", {"assemble_job": asm["id"], "regions": regions[:2000]})
     cut_receipt = artifact(audit["id"], "cut-regression.json")
     scan = stage(run, "acoustic-scan", {"assemble_job": asm["id"]})
@@ -703,6 +717,28 @@ def do_apply_cuts(run: dict) -> dict:
         review_words.update(lost_near_cuts=lost_near, lost_near_cuts_heard_on_local_recheck=recovered, fail=bool(lost_near))
     fillers_left = [w for w in got if w in FILLERS]
     still_heard = removed_still_heard(run["params"].get("word_cuts") or [], words, kept_words, blocks, edited_words)
+    # wizard-os#1175: and once more on a short window around every word-level removal's splice (the whole-edit pass
+    # merged a tag "right?" into its neighbours on Company; whisper over a short window still heard it).
+    splice_checks = []
+    wins = splice_windows(removed_by_cut(words, cuts, named), blocks, float(asm["result"]["summary"]["duration_s"]))
+    if wins:
+        run["step"] = "short-window re-check of removed words"
+        save(run)
+    cleared, flagged = [], []
+    for win in wins:
+        wj = stage(run, "asr", {"audio_job": asm["id"], "language": lang, "start_s": win[0], "end_s": win[1], **vocab(edit)})
+        toks = [w["word"] for w in artifact(wj["id"], "asr.json")["words"]]
+        rows = splice_still_heard(win, words, kept_words, blocks, toks)
+        splice_checks.append({"edited_window_s": win[:2], "asr_job": wj["id"], "text": " ".join(toks)[:300],
+                              "still_heard": [r["word"] for r in rows]})
+        flagged += rows
+        hit = {tuple(r["source_cut"]) for r in rows}
+        cleared += [c for c, _idx, _at in win[2] if (c["start_s"], c["end_s"]) not in hit]
+    # The short window is the closer listen: a whole-edit "still heard" inside a cut it cleared is dropped.
+    inside = lambda r, c: c["start_s"] - 1e-6 <= float(r["source_cut"][0]) and float(r["source_cut"][1]) <= c["end_s"] + 1e-6
+    still_heard = [r for r in still_heard if not any(inside(r, c) for c in cleared)]
+    seen = {tuple(r["source_cut"]) for r in still_heard}
+    still_heard += [r for r in flagged if tuple(r["source_cut"]) not in seen]
     # Every cut edge, measured on the source: one inside a sound clips it (reported; the agent decides; wizard-os#1078).
     src_env = artifact(edit["jobs"]["source_audio"], "energy.json")
     edges_loud = [{"source_s": t, "edge": side} for c in cuts for side, t in (("start", c["start_s"]), ("end", c["end_s"]))
@@ -797,6 +833,8 @@ def do_apply_cuts(run: dict) -> dict:
             "removed_words_still_heard": still_heard,
             "removed_words_note": ("remove_words the re-transcribed edit still hears at their splice (a leftover fragment): "
                                    "widen that cut or keep the word.")} if run["params"].get("word_cuts") else {}),
+        **({"removed_words_still_heard": still_heard} if still_heard and not run["params"].get("word_cuts") else {}),
+        "splice_checks": splice_checks,
         "fillers_heard_in_edit_only": fillers_edit_only, "fillers_in_source_only": fillers_source_only,
         "asr_spelling_variants": variants,
         "filler_note": "ASR can omit fillers (James' asr.py), so a filler heard in only one transcript is listed here, not as lost/added content.",
@@ -1236,7 +1274,10 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
     "chunks); render_final's burned captions use them. "
     "remove_words (optional): word ranges to REMOVE by start_edit's word indexes, each {first, last, reason} (inclusive, at most "
     "12 words), e.g. a filler 'like', a tag 'right', a lead-in 'well, yeah,' or a false start; the app places each cut against the "
-    "waveform so no neighbouring word is clipped and the pause around it closes to a natural beat. They are added to segments."))
+    "waveform so no neighbouring word is clipped and the pause around it closes to a natural beat; a word run into its "
+    "neighbours with no quiet point is cut hard over its own sound (word_cuts[].no_quiet_point), never into them. They are "
+    "added to segments. removed_words_still_heard lists a removed word the app still hears at its splice (short-window "
+    "re-check): widen that cut or keep the word."))
 def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spellings: dict | None = None,
                remove_words: list[dict] | None = None) -> dict:
     def go():
