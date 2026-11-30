@@ -2500,6 +2500,8 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         self.assertIn('"caption_words"}', server)
         self.assertIn('body["caption_words"] = run["params"]["caption_words"]', server)
         self.assertIn("_referenced(ctx, value, words, mapped)", inspect.getsource(workflow._final_render))
+        # the motion render burns the full capture's own timeline: it must carry the same caption words
+        self.assertIn("_referenced(ctx, value, words, mapped, write=False)", inspect.getsource(workflow._motion_root))
 
 
 if __name__ == "__main__":

@@ -942,7 +942,7 @@ def _locked_words(asr_words, duration):
     return words, adjusted
 
 
-def _referenced(ctx, value, words, mapped):
+def _referenced(ctx, value, words, mapped, write=True):
     """wizard-os#1128: caption text from the caller's reference transcript (render_final options.caption_words) where the
     edited-audio recogniser misheard a short run at the same time; timing stays the edited audio's."""
     if not value.get("caption_words"):
@@ -953,7 +953,8 @@ def _referenced(ctx, value, words, mapped):
                                  "on a short run at the same time, the reference words are shown, and matching words take its "
                                  "punctuation. The delivery gate still compares the edited-audio transcript (unchanged) with the "
                                  "final audio's transcript."}
-    ctx.write("caption-reference.json", report)
+    if write:
+        ctx.write("caption-reference.json", report)
     return fixed, report
 
 
@@ -1278,7 +1279,8 @@ def _motion_root(ctx, value, mode):
     words, adjusted = _locked_words(json.loads(asr.read_text())["words"], float(mapped["duration"]))
     if not words:
         raise Rejected("the edited-audio transcript has no words; captions need at least one")
-    if mode == "full":  # only the full capture feeds the burned captions
+    if mode == "full":  # only the full capture feeds the burned captions (its timeline replaces final-render's)
+        words, _ = _referenced(ctx, value, words, mapped, write=False)
         words, _ = _spelled(ctx, value, words, write=False)
     timeline = {"duration": mapped["duration"], "fps": mapped["fps"], "frames": frames, "canvas": list(CANVAS), "words": words,
                 "transcript": " ".join(w["word"] for w in words), "word_source": "Transcriber ASR of the edited audio (apply_cuts' edited-asr job)",
