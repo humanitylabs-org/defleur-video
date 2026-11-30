@@ -296,8 +296,8 @@ def main() -> None:
         stills = sum(1 for r in rows if r.get("still_faces_ignored"))
         flags = []
         if not detected:
-            flags.append("no live face found: centered crop" + (f" (a face that never moves, like a bust or statue, was seen in "
-                                                               f"{stills} of {len(rows)} samples and ignored)" if stills else ""))
+            flags.append(f"no live face found: centered crop (a face that never moves, like a bust or statue, was seen in "
+                         f"{stills} of {len(rows)} samples and ignored)" if stills else "no face found: centered crop")
         elif stills:
             flags.append(f"a face that never moves (a bust, statue or picture) was ignored in {stills} of {len(rows)} samples")
         if edge:

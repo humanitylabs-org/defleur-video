@@ -2463,7 +2463,8 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         import inspect
         import face_audit
         src = inspect.getsource(face_audit.main)
-        for must in ("still_faces(found, greys", "still_faces_ignored", "no live face found", '"live_faces_only": True',
+        for must in ("still_faces(found, greys", "still_faces_ignored", "no live face found", "no face found: centered crop",
+                     '"live_faces_only": True',
                      "bool(seg_boxes[k]) != bool(seg_boxes[current[-1]])"):
             self.assertIn(must, src)
 
