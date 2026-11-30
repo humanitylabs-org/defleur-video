@@ -19,6 +19,7 @@ import time
 import wave
 
 from editing import (DURATION_TOLERANCE_S, Rejected, apply_caption_spellings, parse_caption_spellings, parse_vocabulary,
+                     parse_caption_words, map_caption_words, reconcile_caption_words,
                      vocabulary_prompt)
 import motion
 import styles
@@ -465,9 +466,11 @@ def validate(stage, value, metadata, lookup):
         if value["mode"] not in ("smoke", "proof"):
             raise Rejected("motion-capture mode must be smoke or proof (full capture runs inside final-render)")
     elif stage == "final-render":
-        _obj(value, {"assemble_job", "crop_job", "edited_asr_job"}, {"preset_job", "proof_job", "style", "caption_spellings"})
+        _obj(value, {"assemble_job", "crop_job", "edited_asr_job"}, {"preset_job", "proof_job", "style", "caption_spellings",
+                                                                       "caption_words"})
         _render_refs(value, lookup)
         parse_caption_spellings(value.get("caption_spellings"))
+        parse_caption_words(value.get("caption_words"))
         if "style" in value:
             _style_input(value["style"])
             if value["style"]["spec"]["layout"]["mode"] == "window" and "proof_job" in value:
@@ -916,7 +919,7 @@ def _face_crop(ctx, value, source, metadata):
             file_limit=64 * 1024**2, threads="2")
     audit = json.loads((ctx.root / "face-audit.json").read_text())
     return {"assemble_job": value["assemble_job"], "pass": audit["pass"], "setups": audit["setups"], "flags": audit["flags"],
-            "samples": audit["samples"], "caption_band_top_px": top}
+            "samples": audit["samples"], "caption_band_top_px": top, "live_faces_only": bool(audit.get("live_faces_only"))}
 
 
 def _locked_words(asr_words, duration):
@@ -937,6 +940,22 @@ def _locked_words(asr_words, duration):
         words.append({"word": token, "start": round(start, 3), "end": round(end, 3)})
         last = start
     return words, adjusted
+
+
+def _referenced(ctx, value, words, mapped, write=True):
+    """wizard-os#1128: caption text from the caller's reference transcript (render_final options.caption_words) where the
+    edited-audio recogniser misheard a short run at the same time; timing stays the edited audio's."""
+    if not value.get("caption_words"):
+        return words, None
+    ref = map_caption_words(parse_caption_words(value["caption_words"]), mapped["segments"])
+    fixed, report = reconcile_caption_words(words, ref)
+    report = {**report, "basis": "Caption words only: where the edited-audio transcript disagrees with the reference transcript "
+                                 "on a short run at the same time, the reference words are shown, and matching words take its "
+                                 "punctuation. The delivery gate still compares the edited-audio transcript (unchanged) with the "
+                                 "final audio's transcript."}
+    if write:
+        ctx.write("caption-reference.json", report)
+    return fixed, report
 
 
 def _spelled(ctx, value, words, write=True):
@@ -981,6 +1000,7 @@ def _final_render(ctx, value, source, metadata):
     words, adjusted = _locked_words(json.loads(asr.read_text())["words"], float(mapped["duration"]))
     if not words:
         raise Rejected("the edited-audio transcript has no words; captions need at least one")
+    words, referenced = _referenced(ctx, value, words, mapped)
     words, spelled = _spelled(ctx, value, words)
     ctx.write("caption-style.json", style)
     ctx.write("locked-timeline.json", {"duration": mapped["duration"], "fps": mapped["fps"], "frames": mapped["frames"],
@@ -1092,7 +1112,8 @@ def _final_render(ctx, value, source, metadata):
             "final_sha256": verified["sha256"], "final_bytes": (root / "final.mp4").stat().st_size,
             "captions": {"cues": live.get("caption_cues"), "words": len(words), "frames_with_cue": live["cue_on_frames"],
                          "font": style["font_path"], "timing_adjustments": adjusted,
-                         **({"spellings": {k: spelled[k] for k in ("applied", "unmatched")}} if spelled else {})},
+                         **({"spellings": {k: spelled[k] for k in ("applied", "unmatched")}} if spelled else {}),
+                         **({"reference": {"replaced": referenced["replaced"][:40]}} if referenced else {})},
             "crop": {"setups": face["setups"], "face_pass": face["pass"], "flags": face["flags"]},
             "checks": {"full_decode": integrity["full_decode_pass"], "caption_bounds_and_band": integrity["caption_bounds_pass"],
                        "crop_matches_ledger": live["crop_matches_ledger"], "picture_map_verified": integrity["picture_map_verified"],
@@ -1258,7 +1279,8 @@ def _motion_root(ctx, value, mode):
     words, adjusted = _locked_words(json.loads(asr.read_text())["words"], float(mapped["duration"]))
     if not words:
         raise Rejected("the edited-audio transcript has no words; captions need at least one")
-    if mode == "full":  # only the full capture feeds the burned captions
+    if mode == "full":  # only the full capture feeds the burned captions (its timeline replaces final-render's)
+        words, _ = _referenced(ctx, value, words, mapped, write=False)
         words, _ = _spelled(ctx, value, words, write=False)
     timeline = {"duration": mapped["duration"], "fps": mapped["fps"], "frames": frames, "canvas": list(CANVAS), "words": words,
                 "transcript": " ".join(w["word"] for w in words), "word_source": "Transcriber ASR of the edited audio (apply_cuts' edited-asr job)",

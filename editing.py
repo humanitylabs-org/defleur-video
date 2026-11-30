@@ -1024,3 +1024,94 @@ def parse_vocabulary(value):
 def vocabulary_prompt(vocabulary):
     """The recogniser prompt (whisper initial prompt) that hints these spellings."""
     return ("Names and terms: " + ", ".join(vocabulary) + ".") if vocabulary else ""
+
+
+# ---------- caption text from a reference transcript (wizard-os#1128) ----------
+# The burned captions come from a re-transcription of the EDITED audio by the box's small recogniser. Right at a splice it
+# can mishear a short run ("coherent with the world" -> "IS IT COHERENT? WHAT'S THE WORLD") that the caller's own, better
+# transcript of the same speech has right. render_final(options.caption_words) passes that transcript (source seconds);
+# where the two disagree on a short run of words at the same time, the caption shows the reference words. Timing always
+# stays the edited audio's; the delivery gate keeps comparing the raw edited-audio transcript with the final audio's.
+
+CAPTION_WORDS_MAX = 6000
+CAPTION_FIX_MAX = 6          # at most this many words on either side of one replaced run
+CAPTION_FIX_SLACK_S = 0.6    # a reference run must sit this close in time to the run it replaces
+
+
+def parse_caption_words(value):
+    """Validate caption_words [{word, start_s, end_s}] (source seconds). Returns a cleaned list (raises Rejected)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not 1 <= len(value) <= CAPTION_WORDS_MAX:
+        raise Rejected(f"caption_words must be a list of 1-{CAPTION_WORDS_MAX} {{word, start_s, end_s}} items (source seconds)")
+    out, last = [], -1.0
+    for w in value:
+        if not isinstance(w, dict) or set(w) - {"word", "start_s", "end_s"} or not {"word", "start_s", "end_s"} <= set(w):
+            raise Rejected("each caption_words item must be {word, start_s, end_s}")
+        word, a, b = w["word"], w["start_s"], w["end_s"]
+        if not isinstance(word, str) or not 1 <= len(word.strip()) <= 80 or not _printable(word):
+            raise Rejected("each caption_words word must be 1-80 printable characters")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0 or v > 86400 for v in (a, b)) or b < a:
+            raise Rejected("caption_words times must be seconds with 0 <= start_s <= end_s")
+        if a < last - 0.5:
+            raise Rejected("caption_words must be in time order")
+        last = max(last, float(a))
+        out.append({"word": word.strip(), "start_s": round(float(a), 3), "end_s": round(float(b), 3)})
+    return out
+
+
+def map_caption_words(ref, segments):
+    """Reference words in source seconds -> the kept ones in edited seconds ({word, start, end}). A word is kept when its
+    middle lies in a kept segment (segments: edit-map [{start_s, end_s, output_start}])."""
+    out = []
+    for w in ref:
+        mid = (w["start_s"] + w["end_s"]) / 2
+        seg = next((s for s in segments if float(s["start_s"]) <= mid < float(s["end_s"])), None)
+        if seg is None:
+            continue
+        shift = float(seg["output_start"]) - float(seg["start_s"])
+        a = max(float(seg["start_s"]), w["start_s"]) + shift
+        b = min(float(seg["end_s"]), w["end_s"]) + shift
+        out.append({"word": w["word"], "start": round(a, 3), "end": round(max(a, b), 3)})
+    return out
+
+
+def reconcile_caption_words(words, ref):
+    """Caption words [{word, start, end}] (edited-audio ASR) + reference words in edited seconds -> (words, report).
+    Where the two disagree on a short run (<= CAPTION_FIX_MAX words each side) at the same time, the reference words
+    replace the heard ones inside the heard run's time span, and matching words take the reference's punctuation. Words only the recogniser heard, or only the reference has,
+    are left as heard (no timing evidence to add one; a filler the cut kept stays)."""
+    import difflib
+    report = {"replaced": [], "reference_words": len(ref)}
+    if not words or not ref:
+        return words, report
+    a = [_norm(w["word"]) for w in words]
+    b = [_norm(w["word"]) for w in ref]
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        heard = words[i1:i2]
+        if op == "equal":  # same words: the reference's punctuation ("coherent with", not "coherent? with"), heard timing
+            out += [{**w, "word": r["word"]} if abs(float(r["start"]) - float(w["start"])) <= CAPTION_FIX_SLACK_S else w
+                    for w, r in zip(heard, ref[j1:j2])]
+            continue
+        if op != "replace" or i2 - i1 > CAPTION_FIX_MAX or j2 - j1 > CAPTION_FIX_MAX:
+            out += heard
+            continue
+        refs = ref[j1:j2]
+        start, end = float(heard[0]["start"]), float(heard[-1]["end"])
+        if not (float(refs[0]["start"]) >= start - CAPTION_FIX_SLACK_S and float(refs[-1]["end"]) <= end + CAPTION_FIX_SLACK_S):
+            out += heard
+            continue
+        weights = [max(1, len(_norm(r["word"]))) for r in refs]
+        total, acc = sum(weights), 0
+        prev = out[-1]["start"] if out else 0.0
+        for k, (r, wgt) in enumerate(zip(refs, weights)):
+            t0 = start + (end - start) * acc / total
+            acc += wgt
+            t1 = end if k == len(refs) - 1 else start + (end - start) * acc / total
+            t0 = max(round(t0, 3), prev)
+            out.append({"word": r["word"], "start": t0, "end": max(round(t1, 3), round(t0 + 0.001, 3))})
+            prev = t0
+        report["replaced"].append({"heard": " ".join(str(w["word"]) for w in heard), "caption": " ".join(r["word"] for r in refs),
+                                   "edited_start_s": round(start, 3), "edited_end_s": round(end, 3)})
+    return out, report
