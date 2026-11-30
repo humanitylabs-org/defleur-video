@@ -724,14 +724,21 @@ def do_apply_cuts(run: dict) -> dict:
     if wins:
         run["step"] = "short-window re-check of removed words"
         save(run)
+    cleared, flagged = [], []
     for win in wins:
         wj = stage(run, "asr", {"audio_job": asm["id"], "language": lang, "start_s": win[0], "end_s": win[1], **vocab(edit)})
         toks = [w["word"] for w in artifact(wj["id"], "asr.json")["words"]]
         rows = splice_still_heard(win, words, kept_words, blocks, toks)
         splice_checks.append({"edited_window_s": win[:2], "asr_job": wj["id"], "text": " ".join(toks)[:300],
                               "still_heard": [r["word"] for r in rows]})
-        seen = {tuple(r["source_cut"]) for r in still_heard}
-        still_heard += [r for r in rows if tuple(r["source_cut"]) not in seen]
+        flagged += rows
+        hit = {tuple(r["source_cut"]) for r in rows}
+        cleared += [c for c, _idx, _at in win[2] if (c["start_s"], c["end_s"]) not in hit]
+    # The short window is the closer listen: a whole-edit "still heard" inside a cut it cleared is dropped.
+    inside = lambda r, c: c["start_s"] - 1e-6 <= float(r["source_cut"][0]) and float(r["source_cut"][1]) <= c["end_s"] + 1e-6
+    still_heard = [r for r in still_heard if not any(inside(r, c) for c in cleared)]
+    seen = {tuple(r["source_cut"]) for r in still_heard}
+    still_heard += [r for r in flagged if tuple(r["source_cut"]) not in seen]
     # Every cut edge, measured on the source: one inside a sound clips it (reported; the agent decides; wizard-os#1078).
     src_env = artifact(edit["jobs"]["source_audio"], "energy.json")
     edges_loud = [{"source_s": t, "edge": side} for c in cuts for side, t in (("start", c["start_s"]), ("end", c["end_s"]))
@@ -1267,7 +1274,10 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
     "chunks); render_final's burned captions use them. "
     "remove_words (optional): word ranges to REMOVE by start_edit's word indexes, each {first, last, reason} (inclusive, at most "
     "12 words), e.g. a filler 'like', a tag 'right', a lead-in 'well, yeah,' or a false start; the app places each cut against the "
-    "waveform so no neighbouring word is clipped and the pause around it closes to a natural beat. They are added to segments."))
+    "waveform so no neighbouring word is clipped and the pause around it closes to a natural beat; a word run into its "
+    "neighbours with no quiet point is cut hard over its own sound (word_cuts[].no_quiet_point), never into them. They are "
+    "added to segments. removed_words_still_heard lists a removed word the app still hears at its splice (short-window "
+    "re-check): widen that cut or keep the word."))
 def apply_cuts(project_id: str, segments: list[dict], ctx: Context, caption_spellings: dict | None = None,
                remove_words: list[dict] | None = None) -> dict:
     def go():

@@ -27,7 +27,8 @@ this full edit, in James' house style, with no style questions.
   for the rest (unpunctuated filler "like", tag "right?", lead-ins like "well, yeah, so", false starts and restarts) and remove them
   with `apply_cuts(remove_words=[{first, last, reason}])` by word index; the app places those cuts against the waveform. Never
   remove a content word or change what a sentence claims. A removed word listed in `removed_words_still_heard` (the app
-  listens to every splice again on a short window) is still in the audio: widen that cut or keep the word.
+  listens to every splice again on a short window) is still in the audio: widen that cut or keep the word. A word with
+  no quiet point is cut hard over its own sound (`no_quiet_point` on its word cut); check the gate for a clipped neighbour.
 - **A Short from Clips arrives tightened.** Clips runs its own tightening pass and locks the dialogue (a finished `apply_cuts` run
   on the project) before it hands the Short to you. Keep that cut: report it, plan the motion, and call `apply_cuts` again only for
   changes the owner asks for.

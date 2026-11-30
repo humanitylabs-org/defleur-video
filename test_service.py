@@ -1605,6 +1605,9 @@ print(json.dumps(out))
         self.assertEqual([(r["word"], r["words"], r["source_cut"]) for r in rows], [("right", [2, 2], [24.76, 24.92])])
         self.assertIn("short-window", rows[0]["basis"])
         self.assertEqual(splice_still_heard(win, words, kept, blocks, ["about", "you", "The", "other"]), [])
+        # a link word the recogniser puts at a splice ("about you and when") is not a leftover of a removed "And"
+        joint = [(cuts[0], [2, 3], 24.76)]
+        self.assertEqual(splice_still_heard([23.76, 25.76, joint], words, kept, blocks, ["about", "you", "the", "other"]), [])
         # a word cut named by remove_words belongs to its cut even when its alignment sits outside it
         late = [{"start_s": 24.7, "end_s": 25.0, "reason": "tag"}]
         moved = [dict(w) for w in words]
@@ -1612,9 +1615,21 @@ print(json.dumps(out))
         self.assertEqual(removed_by_cut(moved, late), [])
         self.assertEqual([idx for _c, idx in removed_by_cut(moved, late, {2: late[0]})], [[2]])
 
+    def test_an_insert_held_to_the_reported_end_is_inside_the_timeline(self):
+        """wizard-os#1175: apply_cuts reported 44.039 s for a 44.038667 s edit; an image held to 44.039 s failed capture."""
+        import motion
+        plan = {"beats": [{"start": 1.0, "end": 2.0, **{k: "x" for k in motion.BEAT_FIELDS}, "caption_treatment": "show"}],
+                "inserts": [{"start": 40.0, "end": 44.039, "asset": "assets/a.mp4", "reason": "held ending"}]}
+        out = motion.validate_plan(plan, 44.038667, {"assets/a.mp4"})
+        self.assertEqual(out["inserts"][0]["end"], 44.038667)
+        plan["inserts"][0]["end"] = 44.041                                  # more than the rounding: still refused
+        with self.assertRaisesRegex(motion.Rejected, "inside the edited timeline"):
+            motion.validate_plan(plan, 44.038667, {"assets/a.mp4"})
+
     def test_an_early_aligned_removal_never_cuts_into_the_neighbours_vowel(self):
         """The tester's false start 'that's, it's like': alignment ended 'think' at 6.80 s while its vowel ran to 6.85 s, and
-        the cut started inside it (clipping the 'k'). The cut now starts in the quiet gap; with no quiet point, the word stays."""
+        the cut started inside it (clipping the 'k'). The cut now starts in the quiet gap; with no quiet point it is a hard cut
+        over the word, never into its neighbours (wizard-os#1175)."""
         from editing import edge_in_sound, word_removal_cuts
         # 0-1.05 "think" (aligned to 0.0-1.0) | 1.05-1.15 quiet | 1.15-1.5 "that's," | 1.5-2.0 quiet | 2.0-3.0 "we"
         env = self._envelope([("tone", 1.05), ("quiet", 0.1), ("tone", 0.35), ("quiet", 0.5), ("tone", 1.0)])
@@ -1626,13 +1641,24 @@ print(json.dumps(out))
         self.assertLessEqual(cut["start_s"], 1.15, cut)      # and before "that's" starts
         self.assertFalse(edge_in_sound(env, cut["start_s"], words=words), cut)
         self.assertFalse(edge_in_sound(env, cut["end_s"], words=words), cut)
-        # Connected speech with no dip at all between the words: the removal is skipped, never cut through a sound.
+        # Connected speech with no dip at all between the words: wizard-os#1175 (the word was kept and heard in every
+        # Short) - the removal is a hard cut over the word, never into its neighbours' aligned spans, marked as such.
         env2 = self._envelope([("tone", 0.5), ("steady", 2.0), ("tone", 0.5)])
         words2 = [{"word": "a", "start": 0.0, "end": 1.0}, {"word": "like", "start": 1.0, "end": 2.0}, {"word": "b", "start": 2.0, "end": 3.0}]
         cuts2, skipped2 = word_removal_cuts(words2, [{"first": 1, "last": 1, "reason": "filler"}], 3.0, env2)
-        self.assertEqual(cuts2, [])
-        self.assertIn("no quiet point", skipped2[0]["why"])
+        self.assertEqual(skipped2, [])
+        self.assertEqual((cuts2[0]["start_s"], cuts2[0]["end_s"]), (1.01, 1.99))
+        self.assertTrue(cuts2[0]["no_quiet_point"])
         self.assertTrue(edge_in_sound(env2, 1.0, words=words2))
+        # A squeezed alignment (0.16 s of a 0.35 s word) is widened to where its sound can be, up to the neighbours.
+        words3 = [{"word": "you,", "start": 0.0, "end": 0.95}, {"word": "right?", "start": 1.1, "end": 1.26},
+                  {"word": "The", "start": 1.6, "end": 3.0}]
+        env3 = self._envelope([("tone", 0.5), ("steady", 2.0), ("tone", 0.5)])
+        (cut3,), _ = word_removal_cuts(words3, [{"first": 1, "last": 1, "reason": "tag"}], 3.0, env3)
+        self.assertLessEqual(cut3["start_s"], 0.97)
+        self.assertGreaterEqual(cut3["start_s"], 0.96)
+        self.assertGreaterEqual(cut3["end_s"], 1.5)
+        self.assertLessEqual(cut3["end_s"], 1.59)
 
     def test_assembled_splices_get_a_short_declick_ramp(self):
         """wizard-os#1078: a hard sample splice clicks; each side of a splice fades over 5 ms, nothing else changes."""

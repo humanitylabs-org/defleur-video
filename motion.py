@@ -124,6 +124,17 @@ def caption_policy_violations(plan: dict, caption_style: dict) -> list[str]:
     return out
 
 
+END_SLACK_S = 0.001  # apply_cuts reports edited_duration_s rounded to 1 ms (wizard-os#1175)
+
+
+def _to_end(row: dict, e: float, duration: float | None) -> float:
+    """An end up to END_SLACK_S past the edit is the edit's end as apply_cuts reported it (44.039 s for 44.038667 s):
+    it is moved onto the real end. Trickster #4's ending image held "to the end" failed its capture that way."""
+    if duration is not None and duration + 1e-6 < e <= duration + END_SLACK_S + 1e-9:
+        row["end"] = e = float(duration)
+    return e
+
+
 def validate_plan(plan, duration: float | None, files: set[str]) -> dict:
     """James' visual-plan.json shape plus the app's 'inserts' (fullscreen B-roll windows through #live)."""
     if not isinstance(plan, dict) or set(plan) - {"beats", "caption_suppress", "caption_emphasis", "inserts", "notes"}:
@@ -136,6 +147,7 @@ def validate_plan(plan, duration: float | None, files: set[str]) -> dict:
         if not isinstance(b, dict) or set(b) - {"start", "end", *BEAT_FIELDS, "id", "notes"}:
             raise Rejected(f"beat {i}: allowed keys are start, end, {', '.join(BEAT_FIELDS)}, id, notes")
         s, e = _num(b.get("start"), f"beat {i} start"), _num(b.get("end"), f"beat {i} end")
+        e = _to_end(b, e, duration)
         if not last <= s < e or (duration is not None and e > duration + 1e-6):
             raise Rejected(f"beat {i}: beats must be ordered, non-overlapping and inside the edited timeline ({duration} s)")
         for k in BEAT_FIELDS:
@@ -168,6 +180,7 @@ def validate_plan(plan, duration: float | None, files: set[str]) -> dict:
         if not isinstance(r, dict) or set(r) - {"start", "end", "asset", "fit", "clip_start_s", "reason"}:
             raise Rejected(f"insert {i}: keys start, end, asset, fit (cover|contain), clip_start_s, reason")
         s, e = _num(r.get("start"), f"insert {i} start"), _num(r.get("end"), f"insert {i} end")
+        e = _to_end(r, e, duration)
         if not last <= s < e or (duration is not None and e > duration + 1e-6):
             raise Rejected(f"insert {i}: inserts must be ordered, non-overlapping and inside the edited timeline")
         last = e
@@ -196,6 +209,7 @@ def validate_plan_native(plan, duration: float | None, files: set[str]) -> dict:
         if not isinstance(r, dict) or set(r) - {"start", "end", "asset", "fit", "reason"}:
             raise Rejected(f"insert {i}: keys start, end, asset, fit ('contain'), reason")
         s, e = _num(r.get("start"), f"insert {i} start"), _num(r.get("end"), f"insert {i} end")
+        e = _to_end(r, e, duration)
         if not last <= s < e or (duration is not None and e > duration + 1e-6):
             raise Rejected(f"insert {i}: inserts must be ordered, non-overlapping and inside the edited timeline")
         last = e
