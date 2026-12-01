@@ -7,8 +7,10 @@ caption_layer.py and encode.py, unchanged).
 render - every output frame: background canvas, the source frame named by the edit map contain-fitted into the
          pack's window (light grade; punch-in after a joined range), still-image inserts contain-fitted into the
          pack's insert box with their fades, the persistent text layers (fixed text and per-Short slots), karaoke
-         captions (active word colour, first-word pop) anchored in the caption band, then the whole-picture fade.
-         Audio: the edited WAV with the pack's fades and a two-pass EBU R128 loudness normalisation. Encodes
+         captions (active word colour, first-word pop) anchored in the caption band. No whole-picture fade: Shorts
+         loop, so the first and last frames stay at full brightness (wizard-os#1168; a pack's finish fades are ignored).
+         Audio: the edited WAV with a 5 ms de-click ramp at each end (no fade) and a two-pass EBU R128 loudness
+         normalisation. Encodes
          final.mp4 with encode.py's settings and writes capture-full.json, caption-composite.json and
          layout-ledger.json so James' encode.py --verify-only and the delivery gate read it like any final.
 check  - decoded-pixel checks of the exact final.mp4 against an independent FFmpeg scale of the source frame into the
@@ -73,6 +75,20 @@ def punch_box(w: int, h: int, scale: float) -> tuple[int, int, int, int]:
     """Centre crop of a w x h frame for a punch-in of `scale` (1.08 = 8% closer)."""
     cw, ch = round(w / scale), round(h / scale)
     return (w - cw) // 2, (h - ch) // 2, cw, ch
+
+
+# wizard-os#1168: a Short loops (YouTube Shorts replay it at once), so it never fades the picture to or from black and
+# never fades the audio in or out at either end: every replay would dip through black and silence. A pack's
+# finish.fade_in_s / fade_out_s (Window Noir v1: 0.3 / 0.4 s) are kept in the pack but not applied. The audio only gets a
+# few-millisecond ramp at each end so the cut back to the start does not click. Fades on inserted images stay.
+LOOP_DECLICK_S = 0.005
+
+
+def loop_edges(finish: dict) -> dict:
+    """What the finish does at the Short's two ends: never a fade, only the de-click ramp (recorded in the ledger)."""
+    return {"picture_fade_s": [0.0, 0.0], "audio_declick_s": LOOP_DECLICK_S,
+            "pack_fades_ignored_s": [float(finish.get("fade_in_s", 0)), float(finish.get("fade_out_s", 0))],
+            "why": "Shorts loop: no fade to black or audio fade at either end (wizard-os#1168)"}
 
 
 def fade_factor(t: float, start: float, end: float, fade_in: float, fade_out: float) -> float:
@@ -312,18 +328,17 @@ def _measure_wav(path: Path) -> dict:
 
 
 def finish_audio(src_wav: Path, out_wav: Path, duration: float, finish: dict) -> dict:
-    """The pack's audio finish: fades, then (when set) gain to the loudness target with a 4x-oversampled peak limiter
+    """The pack's audio finish: a de-click ramp at each end (never a fade, wizard-os#1168: Shorts loop), then (when set)
+    gain to the loudness target with a 4x-oversampled peak limiter
     1 dB under the true-peak ceiling (headroom for the AAC encode), corrected by measuring until within 0.2 LU.
     The output keeps the edited WAV's exact sample count, so every later custody check lines up."""
     import wave
     with wave.open(str(src_wav)) as w:
         rate, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
-    fades = []
-    if finish.get("fade_in_s"):
-        fades.append(f"afade=t=in:st=0:d={finish['fade_in_s']}")
-    if finish.get("fade_out_s"):
-        fades.append(f"afade=t=out:st={max(0.0, n / rate - finish['fade_out_s']):.6f}:d={finish['fade_out_s']}")
-    info = {"fade_in_s": finish.get("fade_in_s", 0), "fade_out_s": finish.get("fade_out_s", 0)}
+    ramp = min(LOOP_DECLICK_S, n / rate / 4)
+    fades = [f"afade=t=in:st=0:d={ramp:.6f}", f"afade=t=out:st={max(0.0, n / rate - ramp):.6f}:d={ramp:.6f}"]
+    info = {"fade_in_s": 0, "fade_out_s": 0, "declick_s": round(ramp, 6),
+            "pack_fades_ignored_s": [finish.get("fade_in_s", 0), finish.get("fade_out_s", 0)]}
 
     def run(chain):
         tail = [f"aresample={rate}", f"apad=whole_len={n}", f"atrim=end_sample={n}"]
@@ -347,7 +362,7 @@ def finish_audio(src_wav: Path, out_wav: Path, duration: float, finish: dict) ->
                 break
             gain += target - got["integrated_lufs"]
         info.update({"before": before, "target": {"loudness_lufs": target, "true_peak_db": ceiling}, "passes": tries,
-                     "method": "fades, gain, 4x-oversampled alimiter 1 dB under the true-peak ceiling, measured with ebur128"})
+                     "method": "de-click ramps, gain, 4x-oversampled alimiter 1 dB under the true-peak ceiling, measured with ebur128"})
     with wave.open(str(out_wav)) as w:
         if w.getnframes() != n:
             raise SystemExit(f"finished audio has {w.getnframes()} samples, the edit has {n}")
@@ -486,7 +501,7 @@ def render(a) -> None:
     import numpy as np
     size = W * H * 3
     rows, cue_frames, insert_frames, punched = [], [], [], 0
-    fi, fo = float(finish.get("fade_in_s", 0)), float(finish.get("fade_out_s", 0))
+    fi, fo = loop_edges(finish)["picture_fade_s"]   # always 0, 0: Shorts loop (wizard-os#1168)
     encoder = subprocess.Popen(enc, stdin=subprocess.PIPE)
     try:
         with subprocess.Popen(dec, stdout=subprocess.PIPE) as p:
@@ -534,7 +549,7 @@ def render(a) -> None:
               "inserts": [{k: r[k] for k in ("start", "end", "asset", "picture_box")} for r in lay.inserts],
               "insert_frames": len(insert_frames), "text_layers": lay.layer_boxes, "slots": slots,
               "caption_band": style["safe_rect"], "caption_anchor": style.get("anchor", "center"),
-              "cue_on_frames": sum(cue_frames), "finish": {**finish, "audio": audio_info}}
+              "cue_on_frames": sum(cue_frames), "finish": {**finish, "applied": loop_edges(finish), "audio": audio_info}}
     (root / "layout-ledger.json").write_text(json.dumps(ledger, indent=2))
     print(json.dumps({"frames": frames, "held": held, "cue_frames": sum(cue_frames), "insert_frames": len(insert_frames)}))
 
@@ -572,7 +587,7 @@ def check(a) -> None:
     fps = Fraction(str(edit["fps"]))
     frames, duration = int(edit["frames"]), float(edit["duration"])
     finish = spec.get("finish") or {}
-    fi, fo = float(finish.get("fade_in_s", 0)), float(finish.get("fade_out_s", 0))
+    fi, fo = loop_edges(finish)["picture_fade_s"]
     caps = Captions(timeline["words"], style, a.caption_dir)
     W, H = probe_size(a.source)
     rx, ry, rw, rh = ledger["rect"]

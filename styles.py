@@ -589,6 +589,13 @@ def retire(sid: str, version: str | None, retired: bool = True) -> list[dict]:
 
 # ---------- agent contract ----------
 
+# wizard-os#1168: Shorts loop, so no Short fades to or from black or fades its audio at either end. A pack's
+# finish.fade_in_s / fade_out_s are accepted (published packs carry them) but never applied; this line overrides any
+# STYLE.md text about them for the agent.
+LOOP_EDGES_RULE = ("Shorts loop: DeFleur never fades the picture to or from black and never fades the audio in or out at "
+                   "the start or end of a Short (only a 5 ms de-click), whatever this style's STYLE.md or finish says. "
+                   "Don't add an end fade any other way; end on the last word's natural decay. Fades on inserted images stay.")
+
 def apply_rules(guide: dict, contract: dict, chosen: dict | None) -> tuple[dict, dict]:
     """Copies of GUIDE and MOTION_CONTRACT with the style-specific parts replaced by the pack's rules. House: unchanged objects."""
     if not chosen:
@@ -612,7 +619,8 @@ def apply_rules(guide: dict, contract: dict, chosen: dict | None) -> tuple[dict,
                   "layout": spec["layout"], "STYLE.md": chosen["style_md"], "slots": spec.get("slots", {}),
                   "approval": rules.get("approval"), "insert_box": spec.get("inserts"), "joins": spec.get("joins"),
                   "note": ("This project uses this style: follow its STYLE.md and the replaced rules above; where they differ from "
-                           "James' house text, the style wins.")}
+                           "James' house text, the style wins."),
+                  "loop_edges": LOOP_EDGES_RULE}
     return g, c
 
 

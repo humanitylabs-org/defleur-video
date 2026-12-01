@@ -1,3 +1,26 @@
+# Release: 0.12.2 (Shorts loop: no fade to black and no audio fade at either end)
+
+For humanitylabs-org/wizard-os#1168 (a bug fix, on for everyone). James: "shorts repeat automatically. So that's really not
+good to have a fade out." Window Noir Shorts ended by blending the picture to black over 0.4 s and fading the audio out over
+the same stretch (on the Inflation Short it clipped the tail of the last word), and started from black over 0.3 s, so every
+replay dipped through black and silence: `style_render.py` applied a pack's `finish.fade_in_s`/`fade_out_s` to the whole
+picture and the audio.
+
+- **No edge fades.** The window renderer never fades the whole picture or the audio at the start or end of a Short. A pack's
+  `finish` fades are still accepted (installed packs such as Window Noir v1 carry them, so nothing has to be re-published)
+  but not applied; the audio gets only a 5 ms de-click ramp at each end. `layout-ledger.json` `finish.applied` records it
+  (`picture_fade_s` [0, 0], `audio_declick_s`, `pack_fades_ignored_s`), and the render check samples the edge frames like any
+  other. Loudness, the limiter and the sample-exact length are unchanged. Fades on inserted images stay. The house path
+  (James' `encode.py`, also TSR imagery) never had edge fades and is unchanged.
+- **The agent is told.** A chosen style's guide (`start_edit`, `workflow_guide`) carries `style.loop_edges`: no fade at
+  either end whatever the style's STYLE.md says, don't add one another way. Clips' style handoff says the same.
+- Re-rendering an existing styled project (render_final again, e.g. a draft's own render script) now gives the same Short
+  with no fades at either end.
+- Tests: `assert_loops_without_fades` (the issue's measure: last 0.5 s frame mean within 10% of the 2 s before, first and
+  last frames not dark, every 0.1 s of the final 0.5 s of audio at the level before it) on the style reference render (pack
+  asks for 0.3/0.4 s fades), the window final-render stage and the house final; they fail on 0.12.1 (last frame at 0.10 of
+  the frames before, audio 7517 -> 910 RMS over the last 0.5 s) and pass here.
+
 # Release: 0.12.1 (tags with no quiet point are cut; a removed tag is listened for at its splice; a held ending fits the timeline)
 
 For humanitylabs-org/wizard-os#1175 (a bug fix, on for everyone). Trickster #4's fourth run kept both tag "right?"s
@@ -120,7 +143,7 @@ For humanitylabs-org/wizard-os#1012 (Clips Pipeline: choose a Shorts style, make
 - **Window layout (`style_render.py`, app-original).** 16:9 footage contain-fitted into the pack's window on a background canvas with
   an optional light grade, a punch-in after a joined range, still-image inserts contain-fitted into the pack's image box with fades,
   persistent text layers (fixed text and per-Short slots), karaoke captions (active-word colour, first-word pop, top-anchored band),
-  the whole-picture fade and the audio finish (fades, gain to the loudness target with a 4x-oversampled limiter under the true-peak
+  the whole-picture fade (none since 0.12.2: Shorts loop) and the audio finish (fades, gain to the loudness target with a 4x-oversampled limiter under the true-peak
   ceiling, sample-exact length). James' `encode.py --verify-only`, the decode/framemd5/source-region checks and the delivery gate run
   unchanged on it; `live-check.json` holds decoded-pixel window/layer/caption/insert checks and the measured loudness.
 - **Fonts.** Playfair Display Italic and Cormorant Garamond (+ Italic), SIL OFL, from google/fonts at a pinned commit with hashes.

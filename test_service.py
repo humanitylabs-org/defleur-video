@@ -2046,7 +2046,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.1")
+        self.assertEqual(caps["version"], "0.12.2")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2283,6 +2283,44 @@ print(json.dumps([a, b, done]))
         spec.update(over)
         return {"files": {"style.json": json.dumps(spec), "STYLE.md": "# Test window\nEdit by these rules.\n"}}
 
+    def loop_edges(self, final: Path) -> dict:
+        """wizard-os#1168 measures of a Short's two ends, from the decoded final: frame-mean brightness of the last 0.5 s
+        against the 2 s before it (or all of it, when shorter), the first frame against the first 0.5 s, and the audio
+        level of each 0.1 s of the last 0.5 s against the 2 s before it."""
+        import array, math
+        gray = subprocess.run(["ffmpeg", "-v", "error", "-i", str(final), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                              capture_output=True, check=True).stdout
+        n = 1080 * 1920
+        means = [sum(gray[i * n:(i + 1) * n:97]) / len(gray[i * n:(i + 1) * n:97]) for i in range(len(gray) // n)]
+        rate = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0",
+                               str(final)], capture_output=True, text=True, check=True).stdout.strip().split("/")
+        half = round(0.5 * int(rate[0]) / int(rate[1] if len(rate) > 1 else 1))
+        last, before = means[-half:], means[max(0, len(means) - 5 * half):-half]
+        pcm = array.array("h", subprocess.run(["ffmpeg", "-v", "error", "-i", str(final), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],
+                                              capture_output=True, check=True).stdout)
+        rms = lambda xs: math.sqrt(sum(x * x for x in xs) / max(1, len(xs)))
+        win = 4800
+        return {"last_vs_before": (sum(last) / len(last)) / (sum(before) / len(before)),
+                "last_frame_vs_before": means[-1] / (sum(before) / len(before)),
+                "first_frame_vs_first_half_s": means[0] / (sum(means[:half]) / half),
+                "audio_tail": [rms(pcm[len(pcm) - (k + 1) * win:len(pcm) - k * win]) for k in reversed(range(5))],
+                "audio_before": rms(pcm[max(0, len(pcm) - 25 * win):len(pcm) - 5 * win])}
+
+    def assert_loops_without_fades(self, final: Path, audio=True):
+        """The issue's done-when: last 0.5 s at the brightness of the 2 s before (within 10%), no black first or last frame,
+        no audio fade over the final 0.5 s (each 0.1 s within 10% of the level before; the last one carries the 5 ms
+        de-click and the AAC encoder's end, so within 20%)."""
+        m = self.loop_edges(final)
+        self.assertGreater(m["last_vs_before"], 0.9, m)
+        self.assertLess(m["last_vs_before"], 1.1, m)
+        self.assertGreater(m["last_frame_vs_before"], 0.9, m)
+        self.assertGreater(m["first_frame_vs_first_half_s"], 0.9, m)
+        if audio:
+            for level in m["audio_tail"][:-1]:
+                self.assertGreater(level, 0.9 * m["audio_before"], m)
+            self.assertGreater(m["audio_tail"][-1], 0.8 * m["audio_before"], m)
+        return m
+
     def test_style_pack_validation_refuses_with_plain_reasons(self):
         import styles
         resolved, files, digest = styles.check_pack(self.style_pack())
@@ -2343,13 +2381,14 @@ house_g, house_c = styles.apply_rules(mcp_server.GUIDE, mcp_server.MOTION_CONTRA
 spec = styles.validate_spec(json.loads(sys.argv[2]))
 g, c = styles.apply_rules(mcp_server.GUIDE, mcp_server.MOTION_CONTRACT, {"id": "test-window", "version": "1", "spec": spec, "style_md": "# rules"})
 print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.MOTION_CONTRACT, "captions": c["captions"],
-                  "approval": g["style"]["approval"], "md": g["style"]["STYLE.md"], "house_page": mcp_server.MOTION_CONTRACT["page_rules"][-1],
+                  "approval": g["style"]["approval"], "md": g["style"]["STYLE.md"], "loop": g["style"]["loop_edges"], "house_page": mcp_server.MOTION_CONTRACT["page_rules"][-1],
                   "house_captions": mcp_server.MOTION_CONTRACT["captions"]}))
 """, json.dumps(spec))
         self.assertTrue(g["same"])                                             # no style: the very same house objects
         self.assertEqual(g["captions"], "Window captions in y 1360-1560.")
         self.assertEqual(g["approval"], "Show title and tagline with 2 alternates each.")
         self.assertEqual(g["md"], "# rules")
+        self.assertIn("never fades the picture", g["loop"])                    # wizard-os#1168: overrides any STYLE.md fade line
         self.assertIn("1220-1460", g["house_page"])                           # the house text itself is untouched
         self.assertIn("green spoken word", g["house_captions"])
 
@@ -2397,10 +2436,11 @@ print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.
             self.assertEqual(ledger["inserts"][0]["picture_box"], [0, 686, 1080, 608])   # 16:9 still contain-fitted in the 1080x680 box
             live = json.loads((out / "live-check.json").read_text())
             self.assertTrue(all(r["window_psnr_db"] >= 25 for r in live["samples"] if r["insert"] is None))
-            # whole-picture fade: frame 0 is black
-            first = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out / "final.mp4"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                                   capture_output=True, check=True).stdout
-            self.assertLess(sum(first) / len(first), 3)
+            # wizard-os#1168: Shorts loop. The pack asks for a 0.3 s fade in and 0.4 s fade out; neither is applied.
+            self.assert_loops_without_fades(out / "final.mp4")
+            self.assertEqual(ledger["finish"]["applied"]["picture_fade_s"], [0.0, 0.0])
+            self.assertEqual(ledger["finish"]["applied"]["pack_fades_ignored_s"], [0.3, 0.4])
+            self.assertEqual(ledger["insert_fades_s"], [0.3, 0.3])                        # insert fades stay
             # audio keeps the edit's exact sample count through the finish
             with wave.open(str(out / "edited.wav")) as a, wave.open(str(out / "finished.wav")) as b:
                 self.assertEqual(a.getnframes(), b.getnframes())
@@ -2475,6 +2515,10 @@ print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.
         house = self.stage(pid, "final-render", base)
         self.assertNotIn("style", house["result"]["summary"])
         self.assertNotIn("layout-ledger.json", {a["name"] for a in house["result"]["artifacts"]})
+        # wizard-os#1168: neither the window Short (its pack asks for end fades) nor the house Short fades at either end.
+        for job, name in ((render, "w1168"), (house, "h1168")):
+            client.stage_bundle(job["id"], self.root / name)
+            self.assert_loops_without_fades(self.root / name / "final.mp4")
 
 
 class LiveFacesAndCaptionWordsTests(unittest.TestCase):
