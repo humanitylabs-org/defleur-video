@@ -140,8 +140,12 @@ def validate_plan(plan, duration: float | None, files: set[str]) -> dict:
     if not isinstance(plan, dict) or set(plan) - {"beats", "caption_suppress", "caption_emphasis", "inserts", "notes"}:
         raise Rejected("plan must be an object with beats, optional caption_suppress, caption_emphasis, inserts, notes")
     beats = plan.get("beats")
-    if not isinstance(beats, list) or not 1 <= len(beats) <= 200:
-        raise Rejected("plan.beats must list 1..200 beats (James' contract: every beat is an explanatory change)")
+    # wizard-os#1234: a composition may be only fullscreen inserts (generated images cut in on the spoken word) with no
+    # drawn beat at all; a beat is drawn only where a diagram explains something (never a filler word card).
+    has_inserts = isinstance(plan.get("inserts"), list) and len(plan.get("inserts")) > 0
+    if not isinstance(beats, list) or not (0 if has_inserts else 1) <= len(beats) <= 200:
+        raise Rejected("plan.beats must list 1..200 beats (James' contract: every beat is an explanatory change), "
+                       "or 0 beats when plan.inserts lists the fullscreen inserts")
     last = 0.0
     for i, b in enumerate(beats):
         if not isinstance(b, dict) or set(b) - {"start", "end", *BEAT_FIELDS, "id", "notes"}:

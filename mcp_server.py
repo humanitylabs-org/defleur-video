@@ -1379,7 +1379,8 @@ def preview_framing(project_id: str, ctx: Context, framing: dict | None = None) 
     "defleur/gsap.min.js (vendored GSAP 3.15.0), have <img id=\"live\"> and define window.renderFrame(t) as synchronous "
     "deterministic state reconstruction (paused GSAP timeline + seek); optional window.visualMode(t) and "
     "window.captionSuppressed(t). Every beat must make an explanatory change (cause->effect, state replacement, accumulation, "
-    "topology change, comparison, return to source with new meaning), not a static title card. No network: everything local. "
+    "topology change, comparison, return to source with new meaning), not a static title card. A composition of fullscreen "
+    "inserts alone may send 'beats': [] (no drawn beat: never a word card to fill the plan). No network: everything local. "
     "replace (default true) drops earlier text files but keeps uploaded media. Then capture_motion 'smoke'."))
 def submit_motion(project_id: str, files: dict, plan: dict, replace: bool = True) -> dict:
     def go():

@@ -1,3 +1,19 @@
+# Release: 0.12.4 (a motion composition can be fullscreen inserts alone, with no drawn beat)
+
+For humanitylabs-org/wizard-os#1234 (a bug fix, on for everyone). James on trickster #4 draft-8: the "animation overlay that's
+just some rectangle bars with words in it that flips ... adds absolutely nothing ... It's not a diagram". Clips' TSR imagery
+style had to put one animation in every Short because `submit_motion` refused a plan without beats ("plan.beats must list
+1..200 beats"), even when the Short's visuals are all generated images shown as fullscreen inserts.
+
+- **Inserts alone are a valid plan.** `motion.validate_plan` takes `beats: []` when `plan.inserts` lists at least one insert;
+  a plan with neither is still refused. Smoke/proof capture, the final motion render and its checks (`inserts_show_media`,
+  no motion outside the planned windows, captions) run unchanged; the proof samples the start, 0.25 s and the end, as for
+  any plan, and the final check samples every insert window.
+- `submit_motion`'s description says so, so an agent never adds a word card just to fill the plan.
+- Tests: the motion submission test posts an inserts-only plan (201) and an empty one (422). A box-like run on this image
+  (fake Transcriber, the pinned headless-shell Browser) rendered a Clips TSR composition with one baked image insert and no
+  beat to a 1080x1920 final with `inserts_show_media` passing.
+
 # Release: 0.12.3 (updates no longer fail: the app keeps no hard-linked files in its data)
 
 For humanitylabs-org/defleur-video#26 (a bug fix, on for everyone). Updating DeFleur Video failed on any box that had
