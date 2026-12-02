@@ -1,3 +1,20 @@
+# Release: 0.12.3 (updates no longer fail: the app keeps no hard-linked files in its data)
+
+For humanitylabs-org/defleur-video#26 (a bug fix, on for everyone). Updating DeFleur Video failed on any box that had
+rendered clips ("Runtipi did not update defleur-video: Failed to copy app data for backup; the installed version was
+kept"): each stage that reuses an earlier stage's file hard-linked it into its own `.stage` folder (`workflow.Ctx.ref`),
+and the motion composition copy did the same (`motion.materialize`). Runtipi's pre-update backup refuses any file with more
+than one name. A box-like run of the Piece 1 stages plus a style render left 108 such files (source.wav with 9 names).
+
+- **Copies, not links.** `editing.copy_plain` makes a separate file: a reflink (copy-on-write, no extra space) where the
+  filesystem supports it, else a byte copy. Both places use it; the same run now leaves none.
+- **Old links are broken on start-up.** Before the worker starts, the service walks its data folder (never following
+  symlinks) and gives every file with more than one name its own copy in place (same bytes, mode and times; skipped if
+  the disk would fall under `VIDEO_DISK_RESERVE_MB`). Leftovers of an interrupted copy are removed. So the update after this
+  one goes through on boxes whose data already has links.
+- Tests: the Piece 1 render test asserts no data file has more than one name; a start-up test seeds linked files and checks
+  they come out separate and identical, with symlinks left alone.
+
 # Release: 0.12.2 (Shorts loop: no fade to black and no audio fade at either end)
 
 For humanitylabs-org/wizard-os#1168 (a bug fix, on for everyone). James: "shorts repeat automatically. So that's really not

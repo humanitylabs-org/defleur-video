@@ -5,10 +5,76 @@ DeFleur speech_cut_audit.py. FFmpeg replaces its numpy/matplotlib renderer here;
 we do not execute that CLI or pretend generated evidence is reviewed evidence.
 """
 import math
+import os
+import shutil
+import stat as _stat
+import sys
 
 
 class Rejected(ValueError):
     pass
+
+
+_FICLONE = 0x40049409  # Linux ioctl: share blocks copy-on-write (Btrfs, XFS); a separate file either way
+
+
+def copy_plain(src, dst):
+    """Copy src to a NEW file at dst (never a hard link). Runtipi's pre-update backup refuses app data holding any file
+    with more than one name, so the app must not hard-link files it keeps (#26). Reflinks where the filesystem can,
+    else a byte copy."""
+    import fcntl
+    try:
+        os.unlink(dst)  # replace, never write through: dst may be another name of src's file
+    except FileNotFoundError:
+        pass
+    with open(src, "rb") as s, open(dst, "xb") as d:
+        try:
+            fcntl.ioctl(d.fileno(), _FICLONE, s.fileno())
+            return dst
+        except OSError:
+            shutil.copyfileobj(s, d, 1024 * 1024)
+    return dst
+
+
+def break_hard_links(root, reserve=64 * 1024 * 1024):
+    """Give every regular file under root that has more than one name its own copy, so the app's data can be backed up
+    and updated (#26). Never follows symlinks; skips a file when copying it would leave less than `reserve` bytes free."""
+    done = skipped = 0
+    for dirpath, dirnames, files in os.walk(root, followlinks=False):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            if name.startswith(".") and ".unlink-" in name and name.endswith(".tmp"):
+                try:  # left by an earlier run that stopped mid-copy
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if not _stat.S_ISREG(st.st_mode) or st.st_nlink < 2:
+                continue
+            if shutil.disk_usage(dirpath).free < st.st_size + reserve:
+                skipped += 1
+                continue
+            tmp = os.path.join(dirpath, f".{name}.unlink-{os.getpid()}.tmp")
+            try:
+                copy_plain(path, tmp)
+                os.chmod(tmp, _stat.S_IMODE(st.st_mode))
+                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                os.replace(tmp, path)
+                done += 1
+            except OSError as exc:
+                skipped += 1
+                print(f"defleur-video: could not unlink {path}: {exc}", file=sys.stderr)
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+    if done or skipped:
+        print(f"defleur-video: gave {done} hard-linked data file(s) their own copy; {skipped} left", file=sys.stderr)
+    return {"copied": done, "skipped": skipped}
 
 
 def number(value):
