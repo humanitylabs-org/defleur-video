@@ -30,9 +30,9 @@ import http.client
 import urllib.parse
 import secrets
 from typing import cast
-from editing import DURATION_TOLERANCE_S, Rejected, validate_options, validate_transcript, visual_filters, review_artifacts
+from editing import DURATION_TOLERANCE_S, Rejected, break_hard_links, validate_options, validate_transcript, visual_filters, review_artifacts
 
-VERSION = "0.12.2"
+VERSION = "0.12.3"
 UPSTREAM = "30768288eb1308b18216a5df5eb4648fbce3e55b"
 MAX_UPLOAD = 8 * 1024 * 1024 * 1024
 MAX_PROJECTS = 8
@@ -739,6 +739,8 @@ class Store:
         # Files not referenced by a committed project are interrupted uploads.
         for path in self.root.glob("*.upload"):
             path.unlink()
+        # Older versions hard-linked stage files; Runtipi's pre-update backup refuses those, so updates failed (#26).
+        break_hard_links(self.root, DISK_RESERVE)
         self.worker = threading.Thread(target=self.work, daemon=True)
         self.worker.start()
 

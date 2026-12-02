@@ -23,7 +23,7 @@ import os
 import shutil
 from pathlib import Path
 
-from editing import Rejected
+from editing import Rejected, copy_plain
 
 TEXT_KINDS = {".html", ".css", ".js", ".svg", ".json"}
 BINARY_KINDS = {".png", ".jpg", ".jpeg", ".webp", ".woff2", ".mp4"}
@@ -381,7 +381,7 @@ def ledger_js(edit: dict, plan: dict, ids: list[int], canvas) -> str:
 
 
 def materialize(project: Path, dest: Path) -> dict:
-    """Copy the composition into a capture root (hard links where possible)."""
+    """Copy the composition into a capture root (plain copies, never hard links: #26)."""
     st = status(project)
     if not st["submitted"]:
         raise Rejected("no motion composition submitted for this project (submit_motion)")
@@ -389,8 +389,5 @@ def materialize(project: Path, dest: Path) -> dict:
     for r in st["files"]:
         target = dest / r["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            (root / r["path"]).link_to(target) if hasattr(Path, "link_to") else target.hardlink_to(root / r["path"])
-        except OSError:
-            shutil.copyfile(root / r["path"], target)
+        copy_plain(root / r["path"], target)  # never a hard link: Runtipi's update backup refuses them (#26)
     return st

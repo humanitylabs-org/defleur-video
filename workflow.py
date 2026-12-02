@@ -18,7 +18,7 @@ import sys
 import time
 import wave
 
-from editing import (DURATION_TOLERANCE_S, Rejected, apply_caption_spellings, parse_caption_spellings, parse_vocabulary,
+from editing import (copy_plain, DURATION_TOLERANCE_S, Rejected, apply_caption_spellings, parse_caption_spellings, parse_vocabulary,
                      parse_caption_words, map_caption_words, reconcile_caption_words,
                      vocabulary_prompt)
 import motion
@@ -559,10 +559,7 @@ class Ctx:
             raise Rejected(f"artifact {name} of job {jid} is missing or changed")
         if dest:
             target = self.root / dest
-            try:
-                os.link(path, target)
-            except OSError:
-                shutil.copyfile(path, target)
+            copy_plain(path, target)  # never a hard link: Runtipi's update backup refuses them (#26)
             return target, job
         return path, job
 

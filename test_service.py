@@ -577,8 +577,48 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
         self.assertEqual(text, (workflow.UPSTREAM_ROOT / "skills/defleur-audio/SKILL.md").read_bytes())
         self.assertIn(b"30768288eb1308b18216a5df5eb4648fbce3e55b", self.request("GET", "/v1/workflow/docs/notice")[1])
         self.assertEqual(self.request("GET", "/v1/workflow/docs/..%2Fplugin.json")[0], 404)
+        # #26: Runtipi's pre-update backup refuses any file with more than one name; a render must leave none.
+        self.assertEqual(self.hard_linked(self.server.store.root), {})
         self.assertEqual(self.request("DELETE", f"/v1/projects/{pid}")[0], 200)
         self.assertEqual(self.request("DELETE", f"/v1/projects/{other}")[0], 200)
+
+    @staticmethod
+    def hard_linked(root):
+        found = {}
+        for dirpath, _, files in os.walk(root):
+            for name in files:
+                st = os.lstat(os.path.join(dirpath, name))
+                if st.st_nlink > 1:
+                    found[os.path.relpath(os.path.join(dirpath, name), root)] = st.st_nlink
+        return found
+
+    def test_start_up_gives_hard_linked_data_files_their_own_copy(self):
+        """#26: data from older versions holds hard-linked stage files, which block the app's update; start-up unlinks them."""
+        data = self.root / "unlink26-data"
+        stage = data / "p1" / "j1.stage"
+        later = data / "p1" / "j2.stage"
+        stage.mkdir(parents=True)
+        later.mkdir()
+        (stage / "source.wav").write_bytes(b"RIFF" + bytes(range(256)) * 64)
+        os.chmod(stage / "source.wav", 0o640)
+        for n in range(3):
+            os.link(stage / "source.wav", later / f"copy{n}.wav")
+        (stage / "plain.json").write_text("{}")
+        os.symlink(stage / "source.wav", later / "pointer.wav")
+        (later / ".edit-map.json.unlink-1.tmp").write_text("half")
+        self.assertEqual(len(self.hard_linked(data)), 4)
+        store = service.Store(data)
+        try:
+            self.assertEqual(self.hard_linked(data), {})
+            for n in range(3):
+                self.assertEqual((later / f"copy{n}.wav").read_bytes(), (stage / "source.wav").read_bytes())
+            self.assertEqual(os.stat(later / "copy0.wav").st_mode & 0o777, 0o640)
+            self.assertTrue((later / "pointer.wav").is_symlink())
+            self.assertFalse((later / ".edit-map.json.unlink-1.tmp").exists())
+            (later / "copy1.wav").write_bytes(b"changed")  # copies are separate files now
+            self.assertNotEqual((stage / "source.wav").read_bytes(), b"changed")
+        finally:
+            store.close()
 
     def test_caption_spellings_render_behind_the_switch_and_the_gate_still_counts_spoken_words(self):
         """wizard-os#1021: off -> refused, nothing else changes; on -> the recogniser gets the names, the burned captions get
@@ -2046,7 +2086,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.2")
+        self.assertEqual(caps["version"], "0.12.3")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
