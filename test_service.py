@@ -1628,6 +1628,22 @@ print(json.dumps(out))
         self.assertEqual([r["word"] for r in removed_still_heard(wc, words, kept, blocks, heard)], ["right"])
         self.assertEqual(removed_still_heard(wc, words, kept, blocks, [heard[0], heard[2]]), [])
 
+    def test_a_kept_word_the_short_window_does_not_hear_fails_the_cut(self):
+        """wizard-os#1244: the cut of "right?" ate "Because"; the whole-edit pass still read "victim because we're" (filled
+        in from context) and the gate passed. The kept words right next to a removal must be heard in its short window."""
+        from editing import splice_kept_missing, splice_windows, removed_by_cut
+        words = [{"word": "the", "start": 5.9, "end": 6.0}, {"word": "victim,", "start": 6.0, "end": 6.45},
+                 {"word": "right?", "start": 6.62, "end": 6.78}, {"word": "Because", "start": 6.78, "end": 6.92},
+                 {"word": "we're", "start": 7.24, "end": 7.4}, {"word": "seeing", "start": 7.4, "end": 7.7}]
+        cuts = [{"start_s": 6.485, "end_s": 6.825, "reason": "tag ('right?')"}]
+        blocks = [{"start_s": 0.0, "end_s": 6.485}, {"start_s": 6.825, "end_s": 20.0}]
+        win = splice_windows(removed_by_cut(words, cuts), blocks, 19.0)[0]
+        kept = [{"word": w["word"], "start": w["start"], "end": w["end"], "index": i} for i, w in enumerate(words) if i != 2]
+        rows = splice_kept_missing(win, kept, blocks, ["as", "the", "victim", "we're", "seeing"])
+        self.assertEqual([(r["word"], r["source_index"]) for r in rows], [("Because", 3)])
+        self.assertIn("short-window", rows[0]["basis"])
+        self.assertEqual(splice_kept_missing(win, kept, blocks, ["the", "victims", "because", "we're", "seeing"]), [])
+
     def test_a_removed_tag_is_listened_for_on_a_short_window_at_its_splice(self):
         """wizard-os#1175: on Company a cut over a 'right?' squeezed by alignment to 0.16 s (inside its 0.35 s of sound)
         passed every check: the whole-edit ASR ran it into its neighbours. Each word-level cut's splice is listened to
@@ -1761,6 +1777,42 @@ print(json.dumps(out))
         want = math.cos(math.pi / 4) * tone[24000 - 960 + k] + math.sin(math.pi / 4) * tone[36000 - 960 + k]
         self.assertLessEqual(abs(data[24000 - 960 + k] - want), 6)
         self.assertGreater(max(abs(x) for x in data[23040:24960]), 4000)  # no dip to silence: a crossfade, not a ramp
+
+    def test_hard_cut_edges_are_chosen_by_listening(self):
+        """wizard-os#1244: a hard cut on aligned word times clipped the next kept word ("Because") or left part of the
+        tag. edge-search hears the window around nearby hard cuts (every cut applied) and keeps the edges that keep the
+        neighbours and drop the removed words; the candidates are the asked edge and the quietest valleys near it."""
+        import array, math, workflow
+        rate = 16000
+        mono = array.array("h", (int((0 if abs(i / rate - 1.0) < 0.01 else 9000) * math.sin(2 * math.pi * 220 * i / rate))
+                                 for i in range(rate * 3)))
+        cands = workflow.edge_candidates(mono, rate, 1.06, 0.5, 2.0)
+        self.assertIn(1.06, cands)
+        self.assertTrue(any(abs(c - 1.0) <= 0.01 for c in cands))       # the valley is a candidate
+        self.assertTrue(all(1.06 - workflow.EDGE_REACH_S - 0.01 <= c <= 1.06 + workflow.EDGE_REACH_S + 0.01 for c in cands))
+        self.assertLessEqual(len(cands), workflow.EDGE_CANDIDATES + 1)
+        # the window with two cuts applied: 0.5-1.0 + 1.5-1.8 + 2.0-2.5 s
+        snip = workflow.splice_snippet(mono, rate, 0.5, 2.5, [(1.0, 1.5, 40), (1.8, 2.0, 40)])
+        self.assertEqual(len(snip), int(rate * 0.5) + int(rate * 0.3) + int(rate * 0.5))
+        kept, removed = ["the", "victim,", "Because", "we're", "seeing"], ["right?", "it", "that"]
+        near = {"victim", "because", "we're"}
+        clean = workflow.edge_score("as the victim because we're seeing", kept, removed, near)
+        lost = workflow.edge_score("as the victim, we're seeing", kept, removed, near)
+        fused = workflow.edge_score("as the victim Raikkon we're seeing", kept, removed, near)
+        heard = workflow.edge_score("the victim right because it that we're seeing", kept, removed, near)
+        moved = workflow.edge_score("as the victim because we're seeing", kept, removed, near, moved=0.2)
+        self.assertGreater(clean, lost)
+        self.assertGreater(clean, fused)
+        self.assertGreater(clean, heard)
+        self.assertGreater(clean, moved)                                # same words heard: the asked edges win
+        self.assertGreater(moved, lost)
+        body = {"cuts": [{"start_s": 1.0, "end_s": 1.5, "lo_s": 0.5, "hi_s": 2.0, "ms": 40}], "fixed": [[2.2, 2.4]],
+                "words": [["the", 0.5, 0.6], ["victim,", 0.6, 1.0]]}
+        workflow._edge_cuts(body, 3.0)
+        for bad in ({**body, "cuts": [{**body["cuts"][0], "lo_s": 1.2}]}, {**body, "fixed": [[2.4, 2.2]]},
+                    {**body, "words": [["x", 2, 1]]}):
+            with self.assertRaises(workflow.Rejected):
+                workflow._edge_cuts(bad, 3.0)
 
     def test_clean_cuts_keeps_crossfade_ms_and_refuses_a_long_one(self):
         """wizard-os#1244: crossfade_ms rides on a cut (also when merged) and pcm-assemble validates the list."""

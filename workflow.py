@@ -93,6 +93,7 @@ STAGES = {
     "motion-capture": (3600, "James' capture.cjs (adapted: shared Browser app) smoke/proof capture of the submitted HTML/SVG/GSAP composition + contact sheet"),
     "final-render": (14400, "live frames (final_render.py) or full motion capture (capture.cjs via the Browser app) + James' caption_layer.py/encode.py + encode.py --verify-only + decoded-pixel checks"),
     "delivery-gate": (900, "delivery audio-gate.json receipt + audio_gate.py --stage delivery"),
+    "edge-search": (1200, "listens (Transcriber) to candidate edges of crossfaded hard cuts and keeps the cleanest (app-original)"),
 }
 
 
@@ -325,6 +326,29 @@ def _crossfades(rows):
     return rows
 
 
+def _edge_cuts(value, duration):
+    """edge-search's body (wizard-os#1244): cuts = the crossfaded hard cuts [{start_s, end_s, lo_s, hi_s, ms}], fixed =
+    every other cut [[start, end]], words = the source words [[word, start, end]]."""
+    rows, fixed, words = value["cuts"], value["fixed"], value["words"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 40:
+        raise Rejected("cuts must be a list of 1..40 hard cuts")
+    for row in rows:
+        _obj(row, {"start_s", "end_s", "lo_s", "hi_s", "ms"})
+        lo, a, b, hi = (_num(row[k], k) for k in ("lo_s", "start_s", "end_s", "hi_s"))
+        if not 0 <= lo <= a < b <= hi <= duration + DURATION_TOLERANCE_S:
+            raise Rejected("each cut needs 0 <= lo_s <= start_s < end_s <= hi_s <= the source duration")
+        if not 0 < _num(row["ms"], "ms") <= CROSSFADE_MAX_MS:
+            raise Rejected(f"ms must be above 0 and at most {CROSSFADE_MAX_MS:g}")
+    if not isinstance(fixed, list) or len(fixed) > 400 or not all(
+            isinstance(f, list) and len(f) == 2 and _num(f[0], "fixed start") < _num(f[1], "fixed end") for f in fixed):
+        raise Rejected("fixed must be a list of [start, end] cuts")
+    if not isinstance(words, list) or len(words) > 20000 or not all(
+            isinstance(w, list) and len(w) == 3 and isinstance(w[0], str) and _num(w[1], "word start") <= _num(w[2], "word end")
+            for w in words):
+        raise Rejected("words must be a list of [word, start, end]")
+    return value
+
+
 def _framing(value, segments):
     _obj(value, set(), {"targets", "new_setup_at"})
     targets = value.get("targets", {})
@@ -415,6 +439,11 @@ def validate(stage, value, metadata, lookup):
         if not 0 <= start < end or end - start > 20:
             raise Rejected("CTC window must be 0 <= start < end and at most 20 s")
         lookup(value["asr_job"], {"asr"})
+    elif stage == "edge-search":
+        _obj(value, {"audio_job", "language", "cuts", "fixed", "words"})
+        _lang(value["language"])
+        job, _ = lookup(value["audio_job"], {"source-audio"})
+        _edge_cuts(value, job["result"]["summary"]["duration_s"])
     elif stage == "pcm-assemble":
         _obj(value, {"audio_job", "segments"}, {"crossfades"})
         job, _ = lookup(value["audio_job"], {"source-audio"})
@@ -784,6 +813,191 @@ def crossfade(wav_path, source_path, segments, crossfades):
         w.setparams(params)
         w.writeframes(data.tobytes())
     return rows
+
+
+EDGE_REACH_S = 0.25      # wizard-os#1244: how far from the asked edge a listened edge may move
+EDGE_CONTEXT_S = 1.0     # speech kept on each side of the splices in each listened window
+EDGE_CANDIDATES = 4      # quietest valleys tried per edge (plus the asked edge itself)
+EDGE_PASSES = 2          # rounds over every edge of a group of nearby hard cuts
+
+
+def _norm_word(w):
+    return "".join(c for c in str(w).lower().replace("\u2019", "'") if c.isalnum() or c == "'").strip("'")
+
+
+def _mono(path):
+    import array
+    with wave.open(str(path), "rb") as r:
+        ch, rate, width = r.getnchannels(), r.getframerate(), r.getsampwidth()
+        data = array.array("h", r.readframes(r.getnframes()))
+    if width != 2:
+        raise Rejected("edge-search needs 16-bit PCM source audio")
+    if sys.byteorder != "little":
+        data.byteswap()
+    if ch > 1:
+        data = array.array("h", (int(sum(data[i:i + ch]) / ch) for i in range(0, len(data), ch)))
+    return data, rate
+
+
+def edge_candidates(mono, rate, at, lo, hi, n=EDGE_CANDIDATES, reach=EDGE_REACH_S):
+    """The asked edge plus the n quietest local minima of a 12 ms RMS (4 ms hop) within reach of it, inside [lo, hi]."""
+    import math as _m
+    win, hop = int(rate * 0.012), int(rate * 0.004)
+    a, b = max(lo, at - reach), min(hi, at + reach)
+    rows = []
+    t = a
+    while t <= b:
+        c = int(t * rate)
+        seg = mono[max(0, c - win // 2):min(len(mono), c + win // 2)]
+        rows.append((t, _m.sqrt(sum(x * x for x in seg) / len(seg)) if len(seg) else 0.0))
+        t += hop / rate
+    mins = [rows[i] for i in range(1, len(rows) - 1) if rows[i][1] <= rows[i - 1][1] and rows[i][1] <= rows[i + 1][1]]
+    out = [round(at, 4)]
+    for t, _e in sorted(mins, key=lambda r: r[1]):
+        if len(out) > n:
+            break
+        if all(abs(t - u) >= 0.02 for u in out):
+            out.append(round(t, 4))
+    return sorted(out)
+
+
+def splice_snippet(mono, rate, start, end, cuts, ms_of=None):
+    """The edit as it would sound from `start` to `end` (source seconds) with `cuts` [(a, b, ms)] taken out, each splice
+    joined with the equal-power crossfade `crossfade` uses (16-bit mono samples at the source rate)."""
+    import array
+    import math as _m
+    cuts = sorted((max(start, a), min(end, b), ms) for a, b, ms in cuts if b > start and a < end)
+    keeps, cursor = [], start
+    for a, b, ms in cuts:
+        if a > cursor:
+            keeps.append((cursor, a, ms))
+        cursor = max(cursor, b)
+    keeps.append((cursor, end, 0))
+    out, prev = array.array("h"), None
+    for k, (a, b, ms) in enumerate(keeps):
+        a_i, b_i = int(a * rate), min(len(mono), int(b * rate))
+        if prev is not None:
+            p_end, p_ms = prev
+            half = min(int(rate * p_ms / 2000), len(out) // 3, (b_i - a_i) // 3, max(0, a_i - p_end) // 2)
+            at = len(out)
+            out += array.array("h", mono[a_i:b_i])
+            for j in range(2 * half):
+                t = (j + 0.5) / (2 * half)
+                v = _m.cos(t * _m.pi / 2) * mono[p_end - half + j] + _m.sin(t * _m.pi / 2) * mono[a_i - half + j]
+                out[at - half + j] = max(-32768, min(32767, int(round(v))))
+        else:
+            out += array.array("h", mono[a_i:b_i])
+        prev = (b_i, ms)
+    return out
+
+
+def edge_score(heard, kept, removed, near=(), moved=0.0):
+    """How cleanly a listened window sounds: each kept word heard +1 (+3 for the words right next to a hard cut, in
+    `near`), each removed word heard beyond what the kept words explain -4, and -2 per second the edges moved."""
+    toks = [t for t in (_norm_word(w) for w in heard.split()) if t]
+    kept_n = [_norm_word(w) for w in kept]
+    score = 0.0
+    seen = {}
+    for w in kept_n:
+        seen[w] = seen.get(w, 0) + 1
+        if w and toks.count(w) >= seen[w]:
+            score += 3 if w in near else 1
+    for w in {_norm_word(x) for x in removed}:
+        if w:
+            score -= 4 * max(0, toks.count(w) - kept_n.count(w))
+    return round(score - 2 * moved, 4)
+
+
+def _edge_search(ctx, value, source, metadata):
+    """wizard-os#1244: a hard cut through run-together speech placed on aligned word times clipped the kept word next to
+    it or left part of the removed one (trickster #4's "right? Because it that" -> "victim, Raikkon we're"). Nearby hard
+    cuts are tuned together, one edge at a time: the window around them (every cut applied) is transcribed with that edge
+    on the asked place and on the quietest valleys near it, and the edge whose window keeps the neighbouring words and
+    drops the removed ones wins (two rounds)."""
+    wav, _ = ctx.ref(value["audio_job"], {"source-audio"}, "source.wav", "source.wav")
+    mono, rate = _mono(wav)
+    words = [(str(w[0]), float(w[1]), float(w[2])) for w in value["words"]]
+    hard = [dict(c) for c in value["cuts"]]
+    fixed = [(float(a), float(b), DECLICK_MS) for a, b in value["fixed"]]
+    asked = [(float(c["start_s"]), float(c["end_s"])) for c in hard]
+    inside = lambda w, a, b: a <= (w[1] + w[2]) / 2 <= b
+    all_cuts = asked + [(a, b) for a, b, _ in fixed]
+    groups, cur = [], []
+    for i in sorted(range(len(hard)), key=lambda i: asked[i][0]):
+        if cur and asked[i][0] - asked[cur[-1]][1] > 2 * EDGE_CONTEXT_S:
+            groups.append(cur)
+            cur = []
+        cur.append(i)
+    if cur:
+        groups.append(cur)
+    edges = [list(e) for e in asked]
+    report, heard_cache, calls = [], {}, 0
+    for g in groups:
+        w0, w1 = max(0.0, asked[g[0]][0] - EDGE_CONTEXT_S), min(len(mono) / rate, asked[g[-1]][1] + EDGE_CONTEXT_S)
+        in_win = [w for w in words if w[1] >= w0 - 0.05 and w[2] <= w1 + 0.05]
+        removed = [w[0] for w in in_win if any(inside(w, a, b) for a, b in all_cuts)]
+        kept_w = [w for w in in_win if not any(inside(w, a, b) for a, b in all_cuts)]
+        near = set()
+        for i in g:
+            before = [w for w in kept_w if w[2] <= asked[i][0] + 0.05]
+            after = [w for w in kept_w if w[1] >= asked[i][1] - 0.05]
+            near |= {_norm_word(before[-1][0])} if before else set()
+            near |= {_norm_word(after[0][0])} if after else set()
+        kept = [w[0] for w in kept_w]
+
+        def listen(state):
+            nonlocal calls
+            key = tuple(round(x, 4) for i in g for x in state[i])
+            if key not in heard_cache:
+                cuts = [(state[i][0], state[i][1], float(hard[i]["ms"])) for i in g] + fixed
+                snip = ctx.root / "snip.wav"
+                data = splice_snippet(mono, rate, w0, w1, cuts)
+                if sys.byteorder != "little":
+                    data.byteswap()
+                with wave.open(str(snip), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(data.tobytes())
+                calls += 1
+                ctx.progress(f"edge-search: listening {calls}")
+                _receipt, raw = transcriber.transcribe(snip, value["language"], ctx.deadline)
+                snip.unlink()
+                heard_cache[key] = str(raw.get("text", ""))[:400]
+            heard = heard_cache[key]
+            moved = sum(abs(state[i][0] - asked[i][0]) + abs(state[i][1] - asked[i][1]) for i in g)
+            return edge_score(heard, kept, removed, near, moved), heard
+
+        first, first_heard = listen(edges)
+        best, best_heard = first, first_heard
+        for _round in range(EDGE_PASSES):
+            changed = False
+            for i in g:
+                for side in (0, 1):
+                    at = edges[i][side]
+                    if side == 0:
+                        lo, hi = float(hard[i]["lo_s"]), edges[i][1] - 0.04
+                    else:
+                        lo, hi = edges[i][0] + 0.04, float(hard[i]["hi_s"])
+                    for cand in edge_candidates(mono, rate, asked[i][side], lo, hi):
+                        if abs(cand - at) < 0.001:
+                            continue
+                        trial = [list(e) for e in edges]
+                        trial[i][side] = cand
+                        score, heard = listen(trial)
+                        if score > best:
+                            best, best_heard, edges, changed = score, heard, trial, True
+            if not changed:
+                break
+        for i in g:
+            report.append({"asked": list(asked[i]), "chosen": [round(edges[i][0], 4), round(edges[i][1], 4)]})
+        report[-1].update(window_s=[round(w0, 3), round(w1, 3)], heard=best_heard, score=best,
+                          asked_heard=first_heard, asked_score=first)
+    ctx.write("edge-search.json", {"cuts": report, "listened": calls, "heard": [[list(k), v] for k, v in heard_cache.items()],
+                                   "context_s": EDGE_CONTEXT_S, "reach_s": EDGE_REACH_S,
+                                   "basis": "Transcriber over a window around the splices; not human listening."})
+    order = sorted(range(len(hard)), key=lambda i: asked[i][0])
+    rows = [None] * len(hard)
+    for i, r in zip(order, report):
+        rows[i] = r
+    return {"cuts": rows, "listened": calls}
 
 
 def declick(wav_path, segments, ramp_ms=DECLICK_MS, skip=()):
@@ -1566,5 +1780,5 @@ STAGE_RUNNERS = {
     "source-audio": _source_audio, "resolve-preset": _resolve_preset, "preflight": _preflight, "asr": _asr,
     "align": _align, "acoustic-ctc": _ctc, "pcm-assemble": _pcm_assemble, "speech-cut-audit": _speech_cut_audit,
     "acoustic-scan": _acoustic_scan, "dialogue-gate": _dialogue_gate, "validate-project": _validate_project,
-    "face-crop": _face_crop, "final-render": _final_render, "delivery-gate": _delivery_gate, "motion-capture": _motion_capture,
+    "face-crop": _face_crop, "edge-search": _edge_search, "final-render": _final_render, "delivery-gate": _delivery_gate, "motion-capture": _motion_capture,
 }

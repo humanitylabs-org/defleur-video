@@ -4,6 +4,7 @@ Acoustic review follows the per-edge +/-0.8 second window contract in recovered
 DeFleur speech_cut_audit.py. FFmpeg replaces its numpy/matplotlib renderer here;
 we do not execute that CLI or pretend generated evidence is reviewed evidence.
 """
+import difflib
 import math
 import os
 import shutil
@@ -985,6 +986,40 @@ def splice_still_heard(window, words, kept, blocks, got_tokens):
                 out.append({"word": tok, "words": [idx[0], idx[-1]], "source_cut": [c["start_s"], c["end_s"]],
                             "edited_s": at, "basis": f"short-window re-check ({a:.2f}-{b:.2f} s of the edit)"})
                 break
+    return out
+
+
+def splice_kept_missing(window, kept, blocks, got_tokens):
+    """wizard-os#1244: the kept words right next to each word-level removal that the short-window pass does NOT hear.
+    The whole-edit pass fills in a clipped word from context (trickster #4's "Because" was eaten by the cut of "right?"
+    and "it that", yet the edit transcript still read "victim because we're" and the gate passed), so the closer listen
+    decides. Only words of 3+ letters wholly inside the window and not ASR glue; rows shaped like words_lost_near_cuts."""
+    a, b, items = window
+    heard = [t for t in map(_norm, got_tokens) if t]
+    placed = []
+    for k in kept:
+        s, e = source_to_edited(float(k["start"]), blocks), source_to_edited(float(k["end"]), blocks)
+        if s is None and e is not None:   # a word the cut runs into: what is left of it starts at the splice
+            s = e
+        if e is None and s is not None:
+            e = s
+        if s is not None and e is not None and e > a and s < b:
+            placed.append((k, s, e))
+    expected = [_norm(k["word"]) for k, _s, _e in placed]
+    out, seen = [], set()
+    for c, _idx, _at in items:
+        before = [p for p in placed if float(p[0]["end"]) <= float(c["start_s"]) + 0.05]
+        after = [p for p in placed if float(p[0]["start"]) >= float(c["end_s"]) - 0.05]
+        for k, s, e in ([before[-1]] if before else []) + ([after[0]] if after else []):
+            tok = _norm(k["word"])
+            if len(tok) < 3 or tok in SPLICE_GLUE or not (a <= s and e <= b) or k["index"] in seen:
+                continue
+            like = lambda h: h == tok or (len(h) >= 3 and difflib.SequenceMatcher(None, h, tok).ratio() >= 0.75)
+            if sum(1 for h in heard if like(h)) < expected.count(tok):  # "victims" for "victim" is still heard
+                seen.add(k["index"])
+                out.append({"word": k["word"], "source_index": k["index"], "source_start_s": round(float(k["start"]), 3),
+                            "source_end_s": round(float(k["end"]), 3), "near_cut": [c["start_s"], c["end_s"]],
+                            "basis": f"not heard in the short-window re-check ({a:.2f}-{b:.2f} s of the edit)"})
     return out
 
 
