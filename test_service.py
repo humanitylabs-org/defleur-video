@@ -1411,6 +1411,23 @@ print(json.dumps(out))
         status, err = self.request("POST", f"/v1/projects/{pid}/asset-uploads", json.dumps({"path": "main.js"}).encode(), "application/json")
         self.assertEqual(status, 422)
         plan = {"beats": [beat], "inserts": [{"start": 2.0, "end": 3.0, "asset": "assets/clip.mp4", "fit": "cover", "reason": "B-roll"}]}
+        # wizard-os#1234: images only (no drawn beat) is a valid composition; no beat and no insert is not.
+        status, err = post({**good, "plan": {"beats": []}})
+        self.assertEqual(status, 422, err)
+        status, st = post({**good, "plan": {"beats": [], "inserts": plan["inserts"]}})
+        self.assertEqual(status, 201, st)
+        self.assertEqual((st["beats"], st["inserts"]), (0, 1))
+        self.assertEqual(workflow._proof_indices(96, 24.0, 4.0, {"beats": [], "inserts": plan["inserts"]}), [0, 6, 95])
+        # James' validate_project.py needs a visual beat: an inserts-only plan is checked with each insert stated as one
+        vwork = self.root / "v1234.work"
+        vwork.mkdir()
+        (vwork / "crop-ledger.json").write_text("{}")
+        vroot = workflow._validation_root(vwork, {"beats": [], "inserts": plan["inserts"]})
+        stated = json.loads((vroot / "visual-plan.json").read_text())["beats"]
+        self.assertEqual([(b["start"], b["end"], b["caption_treatment"]) for b in stated], [(2.0, 3.0, "show")])
+        self.assertTrue(all(b[k] for b in stated for k in motion.BEAT_FIELDS))
+        self.assertTrue((vroot / "crop-ledger.json").is_file())
+        self.assertEqual(workflow._validation_root(vwork, plan), vwork)          # a plan with beats is checked as it is
         status, st = post({**good, "plan": plan})
         self.assertEqual(status, 201, st)
         self.assertIn("assets/clip.mp4", [f["path"] for f in st["files"]])  # uploaded media survives a resubmission
@@ -2086,7 +2103,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.3")
+        self.assertEqual(caps["version"], "0.12.4")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])

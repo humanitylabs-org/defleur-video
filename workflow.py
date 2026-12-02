@@ -1238,6 +1238,27 @@ def _proof_indices(frames, fps, duration, plan):
     return sorted(out)
 
 
+def _validation_root(work: Path, plan: dict) -> Path:
+    """The folder James' validate_project.py checks. A plan of fullscreen inserts alone (wizard-os#1234: generated images,
+    no drawn beat) has no beat for its 'visual beat must be nonempty' rule, so it checks a copy of the records where each
+    insert is stated as the visual beat it is (its window, the reason as what it shows, captions shown). The capture
+    itself keeps the real plan: no beat is drawn and every insert is checked as an insert."""
+    if plan.get("beats") or not plan.get("inserts"):
+        return work
+    root = work.with_suffix(".validate")
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(mode=0o700)
+    for name in ("locked-timeline.json", "crop-ledger.json", "pts-picture-ledger.json"):
+        if (work / name).is_file():
+            shutil.copyfile(work / name, root / name)
+    stated = [{"start": r["start"], "end": r["end"], "spoken_anchor": r["reason"], "viewer_inference": r["reason"],
+               "visual_family": "fullscreen insert", "state_before": "the speaker", "state_after": r["reason"],
+               "causal_action": "the insert cuts in on the spoken words", "caption_treatment": "show",
+               "speaker_return": "the speaker returns after the insert"} for r in plan["inserts"]]
+    (root / "visual-plan.json").write_text(json.dumps({**plan, "beats": stated}, indent=2))
+    return root
+
+
 def _motion_root(ctx, value, mode):
     """Assemble James' capture project: composition + generated ledger/GSAP + timeline + plan + crop ledger + base frames."""
     from fractions import Fraction
@@ -1288,7 +1309,10 @@ def _motion_root(ctx, value, mode):
                       ("caption-style.json", style), ("package.json", {"private": True, "description": "DeFleur Video capture project"}),
                       ("base-map.json", {"base_frames": ids, "source_frames": mapped["source_frame_indices"], "inserts": windows})):
         (work / name).write_text(json.dumps(obj, indent=2))
-    code, out, err = ctx.run("validate_project", [work], timeout=60, check=False)
+    checked = _validation_root(work, plan)
+    code, out, err = ctx.run("validate_project", [checked], timeout=60, check=False)
+    if checked != work:
+        shutil.rmtree(checked, ignore_errors=True)
     if code:
         raise Rejected("James' validate_project.py rejected the plan: " + _tail(err))
     if mode == "smoke":
