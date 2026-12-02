@@ -1,3 +1,15 @@
+# Release: 0.12.5 (caption spellings and recogniser names are on for everyone; the switch is gone)
+
+For humanitylabs-org/wizard-os#1021 (switch-default: the feature was approved at show-and-tell, so it is always on).
+
+- **Switch removed.** `caption-spellings` ("Caption spellings for names") is no longer in `GET /api/switches`; the app's
+  switch list is empty. `start_edit(vocabulary=[...])`, `apply_cuts`/`render_final` `caption_spellings` and the
+  `final-render`/`asr` stage inputs are always accepted (still validated). Without them nothing changes.
+- **Saved value cleared.** On start the service drops a saved `caption-spellings` value from `switches.json`; the MCP
+  server no longer reads that file (`WIZARD_SWITCHES_FILE` is gone).
+- Tests: `test_caption_spellings_render_and_the_gate_still_counts_spoken_words`,
+  `test_removed_caption_spellings_switch_is_forgotten`, `test_mcp_caption_spellings_and_vocabulary_are_always_on`.
+
 # Release: 0.12.4 (a motion composition can be fullscreen inserts alone, with no drawn beat)
 
 For humanitylabs-org/wizard-os#1234 (a bug fix, on for everyone). James on trickster #4 draft-8: the "animation overlay that's

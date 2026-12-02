@@ -1051,7 +1051,7 @@ def delivery_word_review(edited_words, final_tokens):
                                       f"{DELIVERY_CLUSTER_WORDS} within {DELIVERY_CLUSTER_S} s.")}
 
 
-# ---------- caption spellings and recogniser names (switch caption-spellings, wizard-os#1021) ----------
+# ---------- caption spellings and recogniser names (wizard-os#1021) ----------
 # The recogniser mishears names ("Pukwudgies" -> "PUG" "WUDGIES"). The editor passes {pattern: replacement}; a pattern is
 # one or more words, "a|b" gives alternatives. Matching is on the joined, case- and punctuation-free words, so
 # "pug wudgies" also matches "Pugwudgies" or "pug-wudgies", and a match may span two caption chunks: the words are fixed

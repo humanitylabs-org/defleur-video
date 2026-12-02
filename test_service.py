@@ -620,9 +620,9 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
         finally:
             store.close()
 
-    def test_caption_spellings_render_behind_the_switch_and_the_gate_still_counts_spoken_words(self):
-        """wizard-os#1021: off -> refused, nothing else changes; on -> the recogniser gets the names, the burned captions get
-        the right spelling, and the delivery gate still compares the spoken words (edited ASR vs final ASR)."""
+    def test_caption_spellings_render_and_the_gate_still_counts_spoken_words(self):
+        """wizard-os#1021 (always on): the recogniser gets the names, the burned captions get the right spelling, and the
+        delivery gate still compares the spoken words (edited ASR vs final ASR); without them nothing changes."""
         from client import Client
         client = Client(f"http://127.0.0.1:{self.server.server_port}", self.token)
         pid = client.upload(self.source)["id"]
@@ -634,13 +634,9 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
         sw = Path(tempfile.mkdtemp(dir=self.root))
         spell = {"pug wudgies": "Pukwudgies", "novair|nover": "Novaire"}
         with patch.dict(os.environ, {"TRANSCRIBER_URL": url, "WIZARD_SWITCHES_DIR": str(sw)}):
-            self.assertFalse(service.switch_on("caption-spellings"))  # off by default
-            status, err = self.request("POST", f"/v1/projects/{pid}/stages/asr",
-                                       json.dumps({"audio_job": src["id"], "language": "en", "vocabulary": ["Novaire"]}))
-            self.assertEqual(status, 422)
-            self.assertIn("caption-spellings", err["error"])
+            self.assertNotIn("caption-spellings", {s["id"] for s in service.switches_doc()["switches"]})
             asr = self.stage(pid, "asr", {"audio_job": src["id"], "language": "en"})
-            self.assertNotIn(b'name="prompt"', seen[-1])  # switch off: the request is unchanged
+            self.assertNotIn(b'name="prompt"', seen[-1])  # no names given: the request is unchanged
             self.assertNotIn("prompt", self.artifact(asr["id"], "asr.json")["provenance"])
             segments = [{"start_s": 0, "end_s": 2, "reason": "whole take"}]
             asm = self.stage(pid, "pcm-assemble", {"audio_job": src["id"], "segments": segments})
@@ -654,11 +650,6 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
             easr = self.stage(pid, "asr", {"audio_job": asm["id"], "language": "en"})
             crop = self.stage(pid, "face-crop", {"assemble_job": asm["id"]})
             body = {"assemble_job": asm["id"], "crop_job": crop["id"], "edited_asr_job": easr["id"]}
-            status, err = self.request("POST", f"/v1/projects/{pid}/stages/final-render", json.dumps({**body, "caption_spellings": spell}))
-            self.assertEqual(status, 422)
-            self.assertIn("caption-spellings", err["error"])
-            (sw / "switches.json").write_text(json.dumps({"caption-spellings": True}))
-            self.assertTrue(service.switch_on("caption-spellings"))
             for bad in ({"x": ""}, {}, "pug"):
                 self.assertEqual(self.request("POST", f"/v1/projects/{pid}/stages/final-render",
                                               json.dumps({**body, "caption_spellings": bad}))[0], 422, bad)
@@ -686,8 +677,7 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
                                                          "final_scan_job": fscan["id"], "dialogue_gate_job": gate["id"]})
             self.assertEqual(self.artifact(delivery["id"], "final-asr-compare.json")["edited_words"], 5)
             self.assertEqual(delivery["result"]["summary"]["words_lost_vs_edited"], [])
-            # Switch off again: the plain render is what it was before (no spellings file, raw words).
-            (sw / "switches.json").write_text(json.dumps({"caption-spellings": False}))
+            # Without spellings the plain render burns the raw words (no spellings file).
             plain = self.stage(pid, "final-render", body)
             self.assertNotIn("spellings", plain["result"]["summary"]["captions"])
             self.assertNotIn("caption-spellings.json", {a["name"] for a in plain["result"]["artifacts"]})
@@ -695,32 +685,35 @@ print(json.dumps([mcp_server.public_run(run, now=1100.0), mcp_server.public_run(
                              ["the", "PUG", "wudgies,", "Mrs.", "Nover."])
         self.assertEqual(self.request("DELETE", f"/v1/projects/{pid}")[0], 200)
 
-    def test_mcp_caption_spellings_and_vocabulary_follow_the_switch(self):
-        sw = Path(tempfile.mkdtemp(dir=self.root)) / "switches.json"
+    def test_removed_caption_spellings_switch_is_forgotten(self):
+        """wizard-os#1021: the caption-spellings switch is gone; a box's saved value for it is cleared at start."""
+        sw = Path(tempfile.mkdtemp(dir=self.root))
+        with patch.dict(os.environ, {"WIZARD_SWITCHES_DIR": str(sw)}):
+            service.forget_removed_switches()  # no file: nothing to do
+            self.assertFalse((sw / "switches.json").exists())
+            (sw / "switches.json").write_text(json.dumps({"caption-spellings": False, "other": True}))
+            self.assertEqual(service.switches_doc()["switches"], [])
+            service.forget_removed_switches()
+            self.assertEqual(json.loads((sw / "switches.json").read_text()), {"other": True})
+
+    def test_mcp_caption_spellings_and_vocabulary_are_always_on(self):
         code = """
 out = {}
-try:
-    mcp_server.check_spellings({"pug wudgies": "Pukwudgies"})
-except mcp_server.ToolError as e:
-    out["off"] = str(e)
-out["vocab_off"] = mcp_server.vocab({"vocabulary": ["Novaire"]})
-mcp_server.SWITCHES_FILE.write_text(json.dumps({"caption-spellings": True}))
 out["on"] = mcp_server.check_spellings({"pug wudgies": "Pukwudgies"})
 out["vocab_on"] = mcp_server.vocab({"vocabulary": ["Novaire"]})
 out["none"] = mcp_server.vocab({})
+out["nothing"] = mcp_server.check_spellings(None)
 try:
     mcp_server.check_spellings({"x": ""})
 except mcp_server.ToolError as e:
     out["bad"] = str(e)
 print(json.dumps(out))
 """
-        with patch.dict(os.environ, {"WIZARD_SWITCHES_FILE": str(sw)}):
-            r = self._mcp_py(code)
-        self.assertIn("defleur-video:caption-spellings", r["off"])
-        self.assertEqual(r["vocab_off"], {})
+        r = self._mcp_py(code)
         self.assertEqual(r["on"], {"pug wudgies": "Pukwudgies"})
         self.assertEqual(r["vocab_on"], {"vocabulary": ["Novaire"]})
         self.assertEqual(r["none"], {})
+        self.assertIsNone(r["nothing"])
         self.assertIn("right spelling", r["bad"])
 
     def test_open_mode_without_token(self):
@@ -2103,7 +2096,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.4")
+        self.assertEqual(caps["version"], "0.12.5")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
