@@ -1040,7 +1040,7 @@ def _referenced(ctx, value, words, mapped, write=True):
 
 
 def _spelled(ctx, value, words, write=True):
-    """Apply the editor's caption_spellings (switch caption-spellings) to the caption words; write what changed."""
+    """Apply the editor's caption_spellings to the caption words; write what changed."""
     if "caption_spellings" not in value:
         return words, None
     fixed, report = apply_caption_spellings(words, parse_caption_spellings(value["caption_spellings"]))

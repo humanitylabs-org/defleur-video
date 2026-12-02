@@ -41,7 +41,6 @@ VERSION = os.environ.get("VIDEO_VERSION", "")
 ID = re.compile(r"^[a-f0-9]{32}$")
 RUN_ID = re.compile(r"^run-[a-f0-9]{32}$")
 LOCK = threading.Lock()
-SWITCHES_FILE = Path(os.environ.get("WIZARD_SWITCHES_FILE") or "/data/switches.json")
 LANG_NAMES = {"english": "en", "spanish": "es", "french": "fr", "german": "de", "italian": "it", "portuguese": "pt",
               "dutch": "nl", "japanese": "ja", "chinese": "zh", "korean": "ko", "russian": "ru", "arabic": "ar", "hindi": "hi"}
 
@@ -318,23 +317,9 @@ def base_url(ctx: Context | None) -> str:
     return "http://127.0.0.1:8787"
 
 
-def spellings_on() -> bool:
-    """The owner's app switch caption-spellings (wizard.app-switches/1, off by default; the service owns the state)."""
-    try:
-        return json.loads(SWITCHES_FILE.read_text()).get("caption-spellings") is True
-    except (OSError, ValueError, AttributeError):
-        return False
-
-
-SPELLINGS_OFF = ("caption spellings and recogniser names are off on this Wizard: the owner turns on the DeFleur Video switch "
-                 "'Caption spellings for names' (defleur-video:caption-spellings)")
-
-
 def check_spellings(value):
     if value is None:
         return None
-    if not spellings_on():
-        raise ToolError(SPELLINGS_OFF)
     try:
         parse_caption_spellings(value)
     except ValueError as e:
@@ -343,8 +328,8 @@ def check_spellings(value):
 
 
 def vocab(params: dict) -> dict:
-    """asr stage extra for a project's recogniser names (empty when none were given or the switch is off now)."""
-    return {"vocabulary": params["vocabulary"]} if params.get("vocabulary") and spellings_on() else {}
+    """asr stage extra for a project's recogniser names (empty when none were given)."""
+    return {"vocabulary": params["vocabulary"]} if params.get("vocabulary") else {}
 
 
 # ---------- background runs ----------
@@ -1243,7 +1228,7 @@ def import_file(path: str) -> dict:
     "style / style_version (optional): an editing style from capabilities.styles; omit for James' house style. The project records it and "
     "the result then carries that style's STYLE.md and rules. joins (optional, styles that punch in): source seconds where the excerpt "
     "jumps to a later range. "
-    "vocabulary (only with the owner's caption-spellings switch on): names and terms the recogniser should expect, the show's list "
+    "vocabulary (optional): names and terms the recogniser should expect, the show's list "
     "plus this project's, e.g. ['Novaire', 'Pukwudgies', 'Lenape']; used for every transcription of this project."))
 def start_edit(project_id: str, language: str | None = None, vocabulary: list[str] | None = None, style: str | None = None,
                style_version: str | None = None, joins: list[float] | None = None) -> dict:
@@ -1255,8 +1240,6 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
             raise ToolError("language must be an ISO code such as 'en' or omitted for auto-detect")
         params = {"language": language}
         if vocabulary is not None:
-            if not spellings_on():
-                raise ToolError(SPELLINGS_OFF)
             try:
                 params["vocabulary"] = parse_vocabulary(vocabulary)
             except ValueError as e:
@@ -1289,7 +1272,7 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
     "source, captions/framing only); use it to return to an uncut edit. A cut may carry crossfade_ms (up to 80): a hard cut "
     "through sound (a word run into its neighbours) is then joined with an equal-power crossfade of that length instead of "
     "the 5 ms de-click; the edit keeps its length (crossfaded_splices in the report). The report's time_map converts source seconds to the "
-    "edited seconds that submit_motion's plan uses. caption_spellings (only with the owner's caption-spellings switch on): "
+    "edited seconds that submit_motion's plan uses. caption_spellings (optional): "
     "{\"heard words\": \"Right Spelling\"} for names the recogniser got wrong, e.g. {\"pug wudgies\": \"Pukwudgies\", "
     "\"novair|nover\": \"Novaire\"} ('|' = alternatives; case and punctuation ignored; may join words split across caption "
     "chunks); render_final's burned captions use them. "
@@ -1482,8 +1465,8 @@ def capture_motion(project_id: str, mode: str, ctx: Context, framing: dict | Non
     "motion-window and caption-suppression checks); {'framing': {...}} as in preview_framing (with motion, the proof's "
     "framing is used). A project started with a style: 'slots' carries the approved text for its slots (e.g. {'title': ..., "
     "'tagline': ...}); a window-layout style needs no capture_motion proof (the app draws its inserts after submit_motion)."
-    " {'caption_spellings': {\"heard words\": \"Right Spelling\"}} (only with the owner's caption-spellings "
-    "switch on) fixes misheard names in the burned captions, as in apply_cuts, and replaces apply_cuts' list."
+    " {'caption_spellings': {\"heard words\": \"Right Spelling\"}} (optional) "
+    "fixes misheard names in the burned captions, as in apply_cuts, and replaces apply_cuts' list."
     " {'caption_words': [{word, start_s, end_s}]} (optional, source seconds of this project's file): your own transcript of "
     "the speech; where the edited-audio recogniser misheard a short run, the burned captions show these words instead "
     "(timing stays the edited audio's)."))
@@ -1494,15 +1477,11 @@ def render_final(project_id: str, ctx: Context, options: dict | None = None) -> 
         opts = options or {}
         if not isinstance(opts, dict) or set(opts) - {"motion", "framing", "plain_reason", "caption_spellings", "slots", "caption_words"}:
             raise ToolError("options may contain only 'motion' (bool), 'framing' (object), 'plain_reason' (text), 'slots' (style "
-                            "text) and 'caption_words' (reference transcript)"
-                            + (" and 'caption_spellings' (object)" if spellings_on() else ""))
+                            "text), 'caption_words' (reference transcript) and 'caption_spellings' (object)")
         try:
             caption_words = parse_caption_words(opts.get("caption_words"))
         except ValueError as e:
             raise ToolError(str(e)) from None
-        if "caption_spellings" in opts and not spellings_on():
-            raise ToolError("options may contain only 'motion' (bool), 'framing' (object) and 'plain_reason' (text); "
-                            + SPELLINGS_OFF)
         spellings = check_spellings(opts["caption_spellings"]) if "caption_spellings" in opts else None
         cuts = runs_for(project_id, "apply_cuts", "done")
         if not cuts:
@@ -1531,12 +1510,12 @@ def render_final(project_id: str, ctx: Context, options: dict | None = None) -> 
                 raise ToolError("framing differs from the proof capture's framing; capture a new proof with this framing")
         edits = runs_for(project_id, "start_edit", "done")
         lang = cut["params"]["edit"].get("language") or (edits[-1]["result"]["language"] if edits else "auto")
-        if spellings is None and cut["params"].get("caption_spellings") is not None and spellings_on():
+        if spellings is None and cut["params"].get("caption_spellings") is not None:
             spellings = cut["params"]["caption_spellings"]
         extra = {"caption_spellings": spellings} if spellings is not None else {}
         if caption_words:
             extra["caption_words"] = caption_words
-        if cut["params"]["edit"].get("vocabulary") and spellings_on():
+        if cut["params"]["edit"].get("vocabulary"):
             extra["vocabulary"] = cut["params"]["edit"]["vocabulary"]
         with LOCK:
             if runs_for(project_id, state="running"):
