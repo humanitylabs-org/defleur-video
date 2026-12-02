@@ -1,3 +1,34 @@
+# Release: 0.12.6 (a hard cut can be joined with a short crossfade; preview_framing says where no face was found)
+
+For humanitylabs-org/wizard-os#1244 (a bug fix, on for everyone). Trickster Short #4 kept the tag "right?" and the false
+start "Because it that" four rounds running: every boundary Clips tried either clipped a kept word or left part of the
+word heard, so Clips put the word back. James: when a cut can't be made cleanly, fall back to a hard cut with a short
+crossfade rather than keeping the word. And 36.55-38.70 s showed only hands or half a face, yet the setup passed.
+
+- **Crossfaded hard cuts.** `apply_cuts` takes `crossfade_ms` (0-80) on a cut. That splice is joined with an equal-power
+  crossfade (the source plays on past the kept span's end under the source before the next kept span) instead of the 5 ms
+  de-click; the edit keeps its exact length, so the time map, captions and picture stay in sync. `pcm-assemble` takes the
+  optional `crossfades` list; `declick.json` and the report (`crossfaded_splices`) list each one. Merged cuts keep it.
+- **Hard-cut edges placed by listening.** Aligned word times run up to ~0.2 s off where words run together, so a hard
+  cut on them ate the kept "Because" or left part of "right?" fused into it ("victim, Raikkon we're"). Before assembly,
+  a new `edge-search` stage tunes each crossfaded hard cut (nearby ones together, every cut applied): it transcribes a
+  ~2 s window around the splices with each edge on the asked place and on the quietest valleys up to 0.25 s away, and
+  keeps the edges whose window keeps the neighbouring words and drops the removed ones. The report lists
+  `listened_edges` (asked, chosen, what was heard).
+- **A kept word the short window doesn't hear fails the gate.** The short-window re-check around each word-level cut
+  now also looks for the kept words right next to it (`splice_checks[].kept_not_heard`); one not heard is a kept word
+  lost near the cut (the whole-edit pass had filled the eaten "Because" in from context and passed).
+- **Where no face was found.** `preview_framing` setups carry `no_face_samples` ([kept segment, source seconds]) and
+  `sample_step_s`. A setup still passes on its other samples, as before; Clips covers those stretches with a picture.
+- Tests: `test_a_hard_cut_asked_with_crossfade_ms_is_crossfaded_not_declicked`,
+  `test_clean_cuts_keeps_crossfade_ms_and_refuses_a_long_one`, `test_hard_cut_edges_are_chosen_by_listening`,
+  `test_a_kept_word_the_short_window_does_not_hear_fails_the_cut`. Box-like runs on this image (real Transcriber,
+  Speaches faster-whisper-small) on a run-together "...the victim, right? Because it that we're seeing...": hard cuts on
+  the aligned word times went from "victim, Raikkon we're seeing" (0.12.5 placement) to "as the victim, because we're
+  seeing the world" (tag start moved 6.62 -> 6.45 s by listening); Clips' own tightening on it ended "as the victim,
+  because we're seeing the world" in every 2 s window. Interview footage with the face covered for 2.1 s: the setup
+  passed with `no_face_samples` at 5.53-7.57 s.
+
 # Release: 0.12.5 (caption spellings and recogniser names are on for everyone; the switch is gone)
 
 For humanitylabs-org/wizard-os#1021 (switch-default: the feature was approved at show-and-tell, so it is always on).

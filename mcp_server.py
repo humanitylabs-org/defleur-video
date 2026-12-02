@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import re
 import threading
@@ -26,7 +27,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # run with -I: make the app's pure helpers importable
 from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, candidates_from, word_removal_cuts, removed_still_heard, edge_in_sound,  # noqa: E402,F401
                      cut_regions, cut_sound_check, delivery_word_review, diff_words, edit_word_review,
-                     recheck_result, recheck_windows, removed_by_cut, splice_windows, splice_still_heard,
+                     recheck_result, recheck_windows, removed_by_cut, splice_windows, splice_still_heard, splice_kept_missing,
                      parse_caption_spellings, parse_vocabulary, parse_caption_words)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
 from mcp.server.mcpserver import Context, MCPServer
@@ -579,6 +580,9 @@ def do_start_edit(run: dict) -> dict:
 
 # ---------- apply_cuts ----------
 
+CROSSFADE_MAX_MS = 80.0  # wizard-os#1244: the longest crossfade a cut may ask for at its splice
+
+
 def clean_cuts(segments: Any, duration: float) -> list[dict]:
     if not isinstance(segments, list) or len(segments) > 300:
         raise ToolError("segments must be a list of 0..300 {start_s, end_s, reason} ranges to REMOVE ([] = no cuts, keep the whole source)")
@@ -599,6 +603,12 @@ def clean_cuts(segments: Any, duration: float) -> list[dict]:
         row = {"start_s": round(a, 6), "end_s": round(b, 6), "reason": reason[:500]}
         if s.get("owner_approved_sound") is True:
             row["owner_approved_sound"] = True
+        if s.get("crossfade_ms") is not None:  # wizard-os#1244: a hard cut joined with a short crossfade
+            xf = s["crossfade_ms"]
+            if type(xf) not in (int, float) or not math.isfinite(xf) or not 0 <= xf <= CROSSFADE_MAX_MS:
+                raise ToolError(f"crossfade_ms must be a number of milliseconds from 0 to {CROSSFADE_MAX_MS}")
+            if xf:
+                row["crossfade_ms"] = float(xf)
         rows.append(row)
     rows.sort(key=lambda r: r["start_s"])
     merged: list[dict] = []
@@ -608,6 +618,8 @@ def clean_cuts(segments: Any, duration: float) -> list[dict]:
             merged[-1]["reason"] += "; " + r["reason"]
             if not r.get("owner_approved_sound"):
                 merged[-1].pop("owner_approved_sound", None)  # an override covers only the range the owner approved
+            if r.get("crossfade_ms"):  # the merged cut's splice is crossfaded when any part of it asked for it
+                merged[-1]["crossfade_ms"] = max(float(merged[-1].get("crossfade_ms") or 0), r["crossfade_ms"])
         else:
             merged.append(dict(r))
     return merged
@@ -647,13 +659,47 @@ def in_cut(t: float, cuts: list[dict]) -> bool:
     return any(c["start_s"] <= t <= c["end_s"] for c in cuts)
 
 
+def listen_edges(run: dict, cuts: list[dict], edit: dict, duration: float) -> tuple[list[dict], list[dict]]:
+    """wizard-os#1244: the edges of each crossfaded hard cut are chosen by listening (workflow edge-search): aligned word
+    times run up to ~0.2 s off where words run together, so a hard cut on them clipped the kept word next to it or left
+    part of the removed one. Returns (cuts with the chosen edges, one report row per hard cut)."""
+    hard = [c for c in cuts if c.get("crossfade_ms")]
+    if not hard:
+        return cuts, []
+    body = []
+    for c in hard:
+        i = cuts.index(c)
+        lo = cuts[i - 1]["end_s"] + 0.02 if i else 0.0
+        hi = cuts[i + 1]["start_s"] - 0.02 if i + 1 < len(cuts) else duration
+        body.append({"start_s": c["start_s"], "end_s": c["end_s"], "lo_s": round(min(lo, c["start_s"]), 6),
+                     "hi_s": round(max(hi, c["end_s"]), 6), "ms": c["crossfade_ms"]})
+    job = stage(run, "edge-search", {"audio_job": edit["jobs"]["source_audio"], "language": edit["language"], "cuts": body,
+                                     "fixed": [[c["start_s"], c["end_s"]] for c in cuts if not c.get("crossfade_ms")],
+                                     "words": [[str(w[1]), float(w[2]), float(w[3])] for w in edit["words"]]})
+    rows = job["result"]["summary"]["cuts"]
+    moved = {id(c): r["chosen"] for c, r in zip(hard, rows)}
+    out = [{**c, "start_s": round(float(moved[id(c)][0]), 6), "end_s": round(float(moved[id(c)][1]), 6)} if id(c) in moved else c
+           for c in cuts]
+    return out, [{**r, "reason": c["reason"]} for c, r in zip(hard, rows)]
+
+
+
+
 def do_apply_cuts(run: dict) -> dict:
     edit = run["params"]["edit"]
     cuts, duration = run["params"]["cuts"], run["params"]["duration_s"]
+    cuts, listened = listen_edges(run, cuts, edit, duration)
+    if listened:
+        run["params"]["cuts"] = cuts
+        save(run)
     keeps = keeps_from(cuts, duration)
     words = [{"word": w[1], "start": w[2], "end": w[3]} for w in edit["words"]]
     lang = edit["language"]
-    asm = stage(run, "pcm-assemble", {"audio_job": edit["jobs"]["source_audio"], "segments": keeps})
+    body = {"audio_job": edit["jobs"]["source_audio"], "segments": keeps}
+    crossfades = [{"source_s": [c["start_s"], c["end_s"]], "ms": c["crossfade_ms"]} for c in cuts if c.get("crossfade_ms")]
+    if crossfades:  # wizard-os#1244: hard cuts joined with a short crossfade instead of the 5 ms de-click
+        body["crossfades"] = crossfades
+    asm = stage(run, "pcm-assemble", body)
     # Regions come from the assembled (sample-exact) segments, the same list the audio was built from.
     blocks = artifact(asm["id"], "edit-map.json")["segments"]
     regions, removed, kept_words = cut_regions(words, blocks, duration, timed=True)
@@ -709,14 +755,16 @@ def do_apply_cuts(run: dict) -> dict:
     if wins:
         run["step"] = "short-window re-check of removed words"
         save(run)
-    cleared, flagged = [], []
+    cleared, flagged, kept_missing = [], [], []
     for win in wins:
         wj = stage(run, "asr", {"audio_job": asm["id"], "language": lang, "start_s": win[0], "end_s": win[1], **vocab(edit)})
         toks = [w["word"] for w in artifact(wj["id"], "asr.json")["words"]]
         rows = splice_still_heard(win, words, kept_words, blocks, toks)
+        missing = splice_kept_missing(win, kept_words, blocks, toks)
         splice_checks.append({"edited_window_s": win[:2], "asr_job": wj["id"], "text": " ".join(toks)[:300],
-                              "still_heard": [r["word"] for r in rows]})
+                              "still_heard": [r["word"] for r in rows], "kept_not_heard": [r["word"] for r in missing]})
         flagged += rows
+        kept_missing += missing
         hit = {tuple(r["source_cut"]) for r in rows}
         cleared += [c for c, _idx, _at in win[2] if (c["start_s"], c["end_s"]) not in hit]
     # The short window is the closer listen: a whole-edit "still heard" inside a cut it cleared is dropped.
@@ -724,6 +772,13 @@ def do_apply_cuts(run: dict) -> dict:
     still_heard = [r for r in still_heard if not any(inside(r, c) for c in cleared)]
     seen = {tuple(r["source_cut"]) for r in still_heard}
     still_heard += [r for r in flagged if tuple(r["source_cut"]) not in seen]
+    # wizard-os#1244: a kept word next to a removal that the short window doesn't hear was clipped by the cut, even when
+    # the whole-edit pass filled it in from context: it fails the gate like any kept word lost near a cut.
+    have = {r.get("source_index") for r in lost_near}
+    extra = [r for r in kept_missing if r["source_index"] not in have]
+    if extra:
+        lost_near = lost_near + extra
+        review_words.update(lost_near_cuts=lost_near, fail=True)
     # Every cut edge, measured on the source: one inside a sound clips it (reported; the agent decides; wizard-os#1078).
     src_env = artifact(edit["jobs"]["source_audio"], "energy.json")
     edges_loud = [{"source_s": t, "edge": side} for c in cuts for side, t in (("start", c["start_s"]), ("end", c["end_s"]))
@@ -801,6 +856,8 @@ def do_apply_cuts(run: dict) -> dict:
         "seconds_removed": round(duration - float(edit_map["duration"]), 3),
         "source_duration_s": round(duration, 3), "edited_duration_s": round(float(edit_map["duration"]), 3),
         "cuts_applied": cuts, "kept_segments": len(keeps),
+        **({"crossfaded_splices": (asm["result"]["summary"].get("crossfades") or [])} if crossfades else {}),
+        **({"listened_edges": listened} if listened else {}),
         "time_map": [{"source_start_s": round(float(b["start_s"]), 3), "source_end_s": round(float(b["end_s"]), 3),
                       "edited_start_s": round(float(b["output_start"]), 3), "edited_end_s": round(float(b["output_end"]), 3)} for b in blocks],
         "time_map_note": "Kept source spans and where they land in the edited video: edited = edited_start_s + (source - source_start_s). Motion beat/insert times are EDITED seconds.",
@@ -873,6 +930,8 @@ def do_preview_framing(run: dict) -> dict:
     return {"project_id": run["project"], "framing": run["params"].get("framing") or {},
             "setups": [{**{k: s[k] for k in ("setup", "segments", "crop", "zoom", "detected", "samples", "pass", "flags")},
                         "still_faces_ignored": int(s.get("still_faces_ignored") or 0),
+                        # wizard-os#1244: [kept segment, source seconds] of the samples with no live face in the crop
+                        "no_face_samples": s.get("missed_s") or [], "sample_step_s": s.get("sample_step_s"),
                         "evidence_image": dl(f"{s['setup']}-crop.png")} for s in cs["setups"]],
             # wizard-os#1128: only faces that move count; a bust, statue or picture on the set is never framed.
             "live_faces_only": bool(cs.get("live_faces_only")),
@@ -1250,7 +1309,11 @@ def start_edit(project_id: str, language: str | None = None, vocabulary: list[st
     "audio assembly, per-edge cut audit, acoustic scan, re-transcription of the edited audio and the dialogue gate in the "
     "background; returns a run_id immediately. Keep calling get_status(run_id) until 'done' for the report: seconds removed, "
     "words lost/added vs the source, gate pass/fail with reasons and download URLs. segments=[] means NO cuts (keep the whole "
-    "source, captions/framing only); use it to return to an uncut edit. The report's time_map converts source seconds to the "
+    "source, captions/framing only); use it to return to an uncut edit. A cut may carry crossfade_ms (up to 80): a hard cut "
+    "through sound (a word run into its neighbours) is then joined with an equal-power crossfade of that length instead of "
+    "the 5 ms de-click; the edit keeps its length (crossfaded_splices in the report). Its edges are placed by listening: "
+    "the app transcribes a ~2 s window around the splice on the asked edges and on the quietest points up to 0.15 s away, "
+    "and keeps the edges that keep the neighbouring words and drop the removed ones (listened_edges in the report). The report's time_map converts source seconds to the "
     "edited seconds that submit_motion's plan uses. caption_spellings (optional): "
     "{\"heard words\": \"Right Spelling\"} for names the recogniser got wrong, e.g. {\"pug wudgies\": \"Pukwudgies\", "
     "\"novair|nover\": \"Novaire\"} ('|' = alternatives; case and punctuation ignored; may join words split across caption "
