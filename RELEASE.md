@@ -1,3 +1,22 @@
+# Release: 0.12.6 (a hard cut can be joined with a short crossfade; preview_framing says where no face was found)
+
+For humanitylabs-org/wizard-os#1244 (a bug fix, on for everyone). Trickster Short #4 kept the tag "right?" and the false
+start "Because it that" four rounds running: every boundary Clips tried either clipped a kept word or left part of the
+word heard, so Clips put the word back. James: when a cut can't be made cleanly, fall back to a hard cut with a short
+crossfade rather than keeping the word. And 36.55-38.70 s showed only hands or half a face, yet the setup passed.
+
+- **Crossfaded hard cuts.** `apply_cuts` takes `crossfade_ms` (0-80) on a cut. That splice is joined with an equal-power
+  crossfade (the source plays on past the kept span's end under the source before the next kept span) instead of the 5 ms
+  de-click; the edit keeps its exact length, so the time map, captions and picture stay in sync. `pcm-assemble` takes the
+  optional `crossfades` list; `declick.json` and the report (`crossfaded_splices`) list each one. Merged cuts keep it.
+- **Where no face was found.** `preview_framing` setups carry `no_face_samples` ([kept segment, source seconds]) and
+  `sample_step_s`. A setup still passes on its other samples, as before; Clips covers those stretches with a picture.
+- Tests: `test_a_hard_cut_asked_with_crossfade_ms_is_crossfaded_not_declicked`,
+  `test_clean_cuts_keeps_crossfade_ms_and_refuses_a_long_one`. Box-like run on this image (real Transcriber, Speaches
+  faster-whisper-small): Clips' tightening cut "right?" and "it that" hard with 40 ms crossfades; whisper on 2 s windows
+  heard "as the victim, because we're seeing the world", no "right", no "it that". Interview footage with the face
+  covered for 2.1 s: the setup passed with `no_face_samples` at 5.53-7.57 s.
+
 # Release: 0.12.5 (caption spellings and recogniser names are on for everyone; the switch is gone)
 
 For humanitylabs-org/wizard-os#1021 (switch-default: the feature was approved at show-and-tell, so it is always on).
