@@ -1737,6 +1737,71 @@ print(json.dumps(out))
         self.assertEqual(data[24240], 10000)                 # untouched after the ramp
         self.assertEqual(sum(1 for x in data if x != 10000), 479)  # the ramp in reaches full gain on its last sample
 
+    def test_a_hard_cut_asked_with_crossfade_ms_is_crossfaded_not_declicked(self):
+        """wizard-os#1244: a tag run into the next word can only be cut through sound. Its splice gets an equal-power
+        crossfade (the source played on past the kept span's end, faded under the source played before the next kept
+        span), the edit keeps its length, and every other splice still gets the 5 ms de-click."""
+        import array, math, struct, workflow
+        rate = 48000
+        with tempfile.TemporaryDirectory() as d:
+            src, wav = Path(d) / "s.wav", Path(d) / "e.wav"
+            tone = [int(8000 * math.sin(2 * math.pi * 200 * i / rate)) for i in range(rate * 2)]
+            with wave.open(str(src), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(struct.pack(f"<{len(tone)}h", *tone))
+            segs = [{"start_s": 0.0, "end_s": 0.5, "start_sample": 0, "end_sample": 24000, "output_start_sample": 0, "output_end_sample": 24000},
+                    {"start_s": 0.75, "end_s": 1.0, "start_sample": 36000, "end_sample": 48000, "output_start_sample": 24000, "output_end_sample": 36000},
+                    {"start_s": 1.5, "end_s": 2.0, "start_sample": 72000, "end_sample": 96000, "output_start_sample": 36000, "output_end_sample": 60000}]
+            edited = tone[0:24000] + tone[36000:48000] + tone[72000:96000]
+            with wave.open(str(wav), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(struct.pack(f"<{len(edited)}h", *edited))
+            fades = workflow.crossfade(wav, src, segs, [{"source_s": [0.5, 0.75], "ms": 40}])
+            ramps = workflow.declick(wav, segs, skip={r["output_sample"] for r in fades})
+            with wave.open(str(wav)) as w:
+                self.assertEqual(w.getnframes(), 60000)          # same length: the time map holds
+                data = array.array("h", w.readframes(60000))
+        self.assertEqual([(r["output_sample"], r["crossfade_samples"], r["crossfade_ms"]) for r in fades], [(24000, 1920, 40.0)])
+        self.assertEqual([r["output_sample"] for r in ramps], [36000])  # the other splice is de-clicked as before
+        self.assertEqual(data[23039], edited[23039])                    # untouched before the crossfade
+        self.assertEqual(data[24960], edited[24960])                    # untouched after it
+        # Inside it the outgoing sound runs on past the cut (source 24000.. = the removed word) under the incoming one.
+        k = 960  # the middle: equal power, both sources at cos(pi/4)
+        want = math.cos(math.pi / 4) * tone[24000 - 960 + k] + math.sin(math.pi / 4) * tone[36000 - 960 + k]
+        self.assertLessEqual(abs(data[24000 - 960 + k] - want), 6)
+        self.assertGreater(max(abs(x) for x in data[23040:24960]), 4000)  # no dip to silence: a crossfade, not a ramp
+
+    def test_clean_cuts_keeps_crossfade_ms_and_refuses_a_long_one(self):
+        """wizard-os#1244: crossfade_ms rides on a cut (also when merged) and pcm-assemble validates the list."""
+        import workflow
+        py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else os.environ.get("E2E_MCP_PYTHON", sys.executable)
+        code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mcp_server
+cuts = mcp_server.clean_cuts([{"start_s": 1, "end_s": 2, "reason": "tag", "crossfade_ms": 40},
+                              {"start_s": 1.5, "end_s": 2.5, "reason": "pause"},
+                              {"start_s": 4, "end_s": 5, "reason": "pause", "crossfade_ms": 0}], 10)
+try:
+    mcp_server.clean_cuts([{"start_s": 1, "end_s": 2, "reason": "x", "crossfade_ms": 500}], 10)
+    err = None
+except mcp_server.ToolError as e:
+    err = str(e)
+print(json.dumps([cuts, err]))
+"""
+        env = {**os.environ, "VIDEO_DATA_DIR": tempfile.mkdtemp()}
+        out = subprocess.run([py, "-I", "-c", code, str(Path(service.__file__).parent)], capture_output=True, text=True, env=env)
+        if out.returncode and "No module named 'mcp'" in out.stderr:
+            self.skipTest("MCP SDK not installed in this Python")
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        cuts, err = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual([c.get("crossfade_ms") for c in cuts], [40.0, None])
+        self.assertEqual(cuts[0]["end_s"], 2.5)
+        self.assertIn("crossfade_ms", err)
+        workflow._crossfades([{"source_s": [1.0, 2.5], "ms": 40}])
+        for bad in ([{"source_s": [1.0], "ms": 40}], [{"source_s": [2, 1], "ms": 40}], [{"source_s": [1, 2], "ms": 90}],
+                    [{"source_s": [1, 2], "ms": 40, "x": 1}]):
+            with self.assertRaises(workflow.Rejected):
+                workflow._crossfades(bad)
+
     def _rumble_wav(self, path, plan, rate=48000):
         """Like _speechy_wav, but the 'room' parts are loud low-frequency rumble (AC/handling noise, < 120 Hz) with
         a broadband level close to speech, and 'uh' is a short voiced filler the ASR did not transcribe."""

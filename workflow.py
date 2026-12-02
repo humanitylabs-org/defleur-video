@@ -305,6 +305,26 @@ def _segments(rows, duration):
     return rows
 
 
+CROSSFADE_MAX_MS = 80.0  # wizard-os#1244
+
+
+def _crossfades(rows):
+    """pcm-assemble's optional crossfades: [{source_s: [cut start, cut end], ms}], the cuts whose splice is crossfaded."""
+    if not isinstance(rows, list) or len(rows) > 300:
+        raise Rejected("crossfades must be a list of at most 300 {source_s: [start, end], ms}")
+    for row in rows:
+        _obj(row, {"source_s", "ms"})
+        span = row["source_s"]
+        if not isinstance(span, list) or len(span) != 2:
+            raise Rejected("crossfades[].source_s must be [cut start, cut end] in source seconds")
+        a, b = _num(span[0], "crossfade start"), _num(span[1], "crossfade end")
+        if not 0 <= a < b:
+            raise Rejected("crossfades[].source_s must be 0 <= start < end")
+        if not 0 < _num(row["ms"], "crossfade ms") <= CROSSFADE_MAX_MS:
+            raise Rejected(f"crossfades[].ms must be above 0 and at most {CROSSFADE_MAX_MS:g}")
+    return rows
+
+
 def _framing(value, segments):
     _obj(value, set(), {"targets", "new_setup_at"})
     targets = value.get("targets", {})
@@ -396,9 +416,11 @@ def validate(stage, value, metadata, lookup):
             raise Rejected("CTC window must be 0 <= start < end and at most 20 s")
         lookup(value["asr_job"], {"asr"})
     elif stage == "pcm-assemble":
-        _obj(value, {"audio_job", "segments"})
+        _obj(value, {"audio_job", "segments"}, {"crossfades"})
         job, _ = lookup(value["audio_job"], {"source-audio"})
         _segments(value["segments"], job["result"]["summary"]["duration_s"])
+        if "crossfades" in value:
+            _crossfades(value["crossfades"])
         if not job["result"]["summary"]["constant_frame_rate"]:
             raise Rejected("assemble_pcm.py needs a CFR source; this source requires a PTS picture ledger (not built)")
     elif stage == "speech-cut-audit":
@@ -708,7 +730,63 @@ def _ctc(ctx, value, source, metadata):
 DECLICK_MS = 5.0  # wizard-os#1078: a short ramp on each side of a splice removes the click of a hard sample cut
 
 
-def declick(wav_path, segments, ramp_ms=DECLICK_MS):
+def crossfade(wav_path, source_path, segments, crossfades):
+    """wizard-os#1244: join the splice of each listed cut with an equal-power crossfade instead of the de-click, in place.
+    A hard cut through sound (a tag run into the next word) clicks or chops with a 5 ms ramp; here the last half of the
+    crossfade window plays the source on past the kept span's end and the first half plays it on before the next kept
+    span's start, so the outgoing sound fades under the incoming one. The edit keeps its exact length and every sample
+    outside the windows. Returns one row per crossfaded splice (the de-click skips those)."""
+    import array
+    import math as _m
+
+    def read(path):
+        with wave.open(str(path), "rb") as r:
+            params = r.getparams()
+            data = array.array("h", r.readframes(r.getnframes()))
+        if sys.byteorder != "little":
+            data.byteswap()
+        return params, data
+
+    params, data = read(wav_path)
+    sparams, src = read(source_path)
+    ch, rate = params.nchannels, params.framerate
+    if (sparams.nchannels, sparams.framerate, sparams.sampwidth) != (ch, rate, params.sampwidth) or params.sampwidth != 2:
+        return []
+    total_src = len(src) // ch
+    rows = []
+    for a, b in zip(segments, segments[1:]):
+        if int(a["end_sample"]) == int(b["start_sample"]):
+            continue
+        want = next((x for x in crossfades if abs(float(x["source_s"][0]) - float(a["end_s"])) <= 0.002
+                     and abs(float(x["source_s"][1]) - float(b["start_s"])) <= 0.002), None)
+        if want is None:
+            continue
+        gap = int(b["start_sample"]) - int(a["end_sample"])
+        half = min(int(rate * float(want["ms"]) / 2000),
+                   (int(a["output_end_sample"]) - int(a["output_start_sample"])) // 3,
+                   (int(b["output_end_sample"]) - int(b["output_start_sample"])) // 3,
+                   max(0, gap) // 2, int(a["end_sample"]), total_src - int(b["start_sample"]))
+        if half < 2:
+            continue
+        at, n = int(b["output_start_sample"]), 2 * half
+        out_src, in_src = int(a["end_sample"]) - half, int(b["start_sample"]) - half
+        for k in range(n):
+            t = (k + 0.5) / n
+            g_out, g_in = _m.cos(t * _m.pi / 2), _m.sin(t * _m.pi / 2)
+            for c in range(ch):
+                v = g_out * src[(out_src + k) * ch + c] + g_in * src[(in_src + k) * ch + c]
+                data[(at - half + k) * ch + c] = max(-32768, min(32767, int(round(v))))
+        rows.append({"output_sample": at, "output_s": round(at / rate, 6), "crossfade_samples": n,
+                     "crossfade_ms": round(n * 1000 / rate, 3), "cut_source_s": [a["end_s"], b["start_s"]]})
+    if sys.byteorder != "little":
+        data.byteswap()
+    with wave.open(str(wav_path), "wb") as w:
+        w.setparams(params)
+        w.writeframes(data.tobytes())
+    return rows
+
+
+def declick(wav_path, segments, ramp_ms=DECLICK_MS, skip=()):
     """Fade the last ramp_ms of the span before every splice out and the first ramp_ms after it in (linear), in place.
     A splice is where two kept spans meet that were not adjacent in the source. The ramp is capped at a third of either
     span. Sample count, format and all other samples stay exactly as assembled. Returns one row per splice."""
@@ -723,6 +801,8 @@ def declick(wav_path, segments, ramp_ms=DECLICK_MS):
         if int(a["end_sample"]) == int(b["start_sample"]):
             continue  # contiguous in the source: no splice, nothing to smooth
         at = int(b["output_start_sample"])
+        if at in skip:
+            continue  # crossfaded instead (wizard-os#1244)
         n = min(int(rate * ramp_ms / 1000), (int(a["output_end_sample"]) - int(a["output_start_sample"])) // 3,
                 (int(b["output_end_sample"]) - int(b["output_start_sample"])) // 3)
         if n < 2:
@@ -756,15 +836,19 @@ def _pcm_assemble(ctx, value, source, metadata):
     with wave.open(str(ctx.root / "edited.wav")) as edited:
         if edited.getnframes() != mapped["samples"]:
             raise Rejected("Assembled PCM does not match sample ledger")
-    ramps = declick(ctx.root / "edited.wav", mapped["segments"])
-    ctx.write("declick.json", {"ramp_ms": DECLICK_MS, "splices": ramps,
+    fades = crossfade(ctx.root / "edited.wav", ctx.root / "source.wav", mapped["segments"], value["crossfades"]) \
+        if value.get("crossfades") else []
+    ramps = declick(ctx.root / "edited.wav", mapped["segments"], skip={r["output_sample"] for r in fades})
+    ctx.write("declick.json", {"ramp_ms": DECLICK_MS, "splices": ramps, "crossfades": fades,
                                "basis": "Linear fade-out/fade-in at every splice between two non-adjacent source spans; sample "
-                                        "count and every sample outside the ramps unchanged (wizard-os#1078)."})
+                                        "count and every sample outside the ramps unchanged (wizard-os#1078). A splice of a "
+                                        "cut sent with crossfade_ms gets an equal-power crossfade instead (wizard-os#1244)."})
     blocks = [{"id": f"segment-{i}", "source_start_s": seg["start_s"], "source_end_s": seg["end_s"]} for i, seg in enumerate(mapped["segments"])]
     ctx.write("blocks.json", {"blocks": blocks, "derived_from": "edit-map.json segments (sample-exact)"})
     return {"audio_job": value["audio_job"], "duration_s": mapped["duration"], "frames": mapped["frames"], "fps": mapped["fps"],
             "segments": len(mapped["segments"]),
-            "removed_s": round(s["duration_s"] - mapped["duration"], 6)}
+            "removed_s": round(s["duration_s"] - mapped["duration"], 6),
+            **({"crossfades": fades} if fades else {})}
 
 
 def _speech_cut_audit(ctx, value, source, metadata):

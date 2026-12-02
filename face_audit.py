@@ -339,7 +339,11 @@ def main() -> None:
             for fx, fy, fw, fh, _ in ignored.get(pick) or []:  # still faces (bust, statue): grey
                 cv2.rectangle(img, (int(fx * s_), int(fy * s_)), (int((fx + fw) * s_), int((fy + fh) * s_)), (128, 128, 128), 2)
             cv2.imwrite(str(a.out / f"setup-{sid}-crop.png"), img)
+        # wizard-os#1244: where no live face was found (turned away, only hands, half a face): the setup still passes on
+        # its other samples, so the caller gets the places to cover with a picture ([segment, source seconds]).
+        missed = [[r["segment"], r["source_s"]] for r in rows if not r["faces"]]
         summary["setups"].append({"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": len(rows),
+                                  "missed_s": missed, "sample_step_s": round(step, 3),
                                   "detected": detected, "still_faces_ignored": stills, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags})
