@@ -27,10 +27,13 @@ as a STILL_CELLS x STILL_CELLS grid; when its most-changed cell changes by at le
 STILL_NOISE_K times the frame's own noise (the median cell change over the whole frame), the face moved.
 wizard-os#1275: on the TSR set (near-black studio, James seated, a large microphone in front of his mouth, his head
 nearly still while he looks down and talks) the mouth is hidden, and only eyes, brows and small head moves are left:
-about 1.2 grey levels in a cell, under STILL_CELL_DIFF, so 0.12.7 still called him "a face that never moves" in 85 of 88
-samples. A cell that changes by STILL_CELL_REL of the face's own contrast (its grey standard deviation) also counts
-(rebuilt set: speaker median 0.058, a marble bust 0.002, p90 0.006), and a face is live when it moves in at least
-STILL_LIVE_SHARE of its sampled pairs (not only in most of them): a person does now and then, a bust never.
+about 1-1.2 grey levels in a cell, under STILL_CELL_DIFF, so 0.12.7 still called him "a face that never moves" in 85 of 88
+samples. A still picture flickers too (codec noise on a textured face: 0.6-1.2 in a cell, and on a flat black studio the
+frame's own noise reads 0), but evenly over the whole face, while a living face changes in one place. So a cell that
+changes by at least STILL_CELL_FLOOR, by STILL_CELL_LOCAL times the face's mean change and by more than the frame noise
+also counts, and a face is live when it moves in at least STILL_LIVE_SHARE of its sampled pairs (a person does now and
+then; a bust never). Measured on 52 rebuilt clips (busts, frozen pictures and calm speakers, flat and noisy black
+studios, 960x540 to 1080p): stills moved in at most 14% of their pairs, calm speakers in at least 24%.
 --framing speaker_x (wizard-os#1275): where the caller knows the speaker sits (an earlier render of the same footage):
 a sample with no live face frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the
 motion check called still, and the audit says so; a bust elsewhere in the frame is still never framed.
@@ -61,9 +64,9 @@ STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region 
 STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as this many cells across and down
 STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
 STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
-STILL_CELL_REL = 0.04   # wizard-os#1275: ... or this share of the face region's own contrast (grey std): a dark, calm face
-STILL_CELL_FLOOR = 0.3  # ... but never under this many grey levels (codec flicker on a flat face)
-STILL_LIVE_SHARE = 0.25  # a face that moves in at least this share of its sampled pairs is live
+STILL_CELL_FLOOR = 0.9  # wizard-os#1275: ... or at least this much (mean grey level) in one cell
+STILL_CELL_LOCAL = 2.0  # ... when that cell changed this many times more than the face as a whole (one place, not flicker)
+STILL_LIVE_SHARE = 0.2  # a face that moves in at least this share of its sampled pairs is live
 SPEAKER_X_NEAR = 0.12   # framing speaker_x: a face this close (share of the source width) is the speaker
 NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
@@ -164,26 +167,17 @@ def cell_change(ga, gb, box, width) -> float | None:
     return max(means) if means else None
 
 
-def region_contrast(g, box, width) -> float:
-    """The grey standard deviation of the face region in one frame (how much a moving feature can change it)."""
-    k = GREY_WIDTH / width
-    x0, y0 = max(0, int(box[0] * k)), max(0, int(box[1] * k))
-    x1, y1 = min(g.shape[1], int((box[0] + box[2]) * k) + 1), min(g.shape[0], int((box[1] + box[3]) * k) + 1)
-    if x1 - x0 < 2 or y1 - y0 < 2:
-        return 0.0
-    return float(g[y0:y1, x0:x1].std())
-
-
 def part_moved(ga, gb, box, width, noise=None) -> bool:
-    """Part of the face changed (wizard-os#1268): its most-changed cell clears the frame's noise and either
-    STILL_CELL_DIFF or (wizard-os#1275) STILL_CELL_REL of the face's own contrast."""
+    """Part of the face changed (wizard-os#1268): its most-changed cell clears the frame's noise and STILL_CELL_DIFF, or
+    (wizard-os#1275) STILL_CELL_FLOOR while changing STILL_CELL_LOCAL times more than the face as a whole."""
     cell = cell_change(ga, gb, box, width)
     if cell is None:
         return False
     noise = frame_noise(ga, gb) if noise is None else noise
     if cell < max(STILL_CELL_FLOOR, STILL_NOISE_K * noise):
         return False
-    return cell >= STILL_CELL_DIFF or cell >= STILL_CELL_REL * region_contrast(ga, box, width)
+    whole = region_diff(ga, gb, box, width) or 0.0
+    return cell >= STILL_CELL_DIFF or cell >= STILL_CELL_LOCAL * whole
 
 
 def change(a, b, diff) -> float:

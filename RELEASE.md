@@ -5,17 +5,19 @@ cropped James out: the face check called him "a face that never moves" in 85 of 
 near-black studio behind a large microphone that hides his mouth, his head nearly still while he looks down and talks,
 so only his eyes, brows and small head moves change: about 1.2 grey levels in a cell, under 0.12.7's 1.5.
 
-- **A calm face is live.** A face cell that changes by 4% of the face's own contrast (its grey standard deviation, at
-  least 0.3 grey levels and 3x the frame's noise) also counts as movement, and a face is live when it moves in at least a
-  quarter of its sampled pairs (not only in most of them). Rebuilt TSR set (real interview footage with the head held at
-  10% of its motion, a static microphone over the mouth, a real marble bust photo on a black ground): 0.12.7 called the
-  speaker still in 58 of 58 samples; 0.12.8 in 0 of 58, and the bust in 58 of 58 as before. Frozen frames (noise 4/10)
-  and the wizard-os#1128 bust check give the same verdicts as 0.12.7.
+- **A calm face is live.** A face cell that changes by at least 0.9 grey levels, twice as much as the face as a whole
+  and more than 3x the frame's noise, also counts as movement (a living face changes in one place; a bust or picture's
+  codec flicker is spread evenly over it, and on a flat black studio the frame noise reads 0), and a face is live when it
+  moves in at least a fifth of its sampled pairs (not only in most of them). On 63 rebuilt clips (busts, frozen
+  pictures and calm speakers behind a microphone, flat and noisy black studios, 960x540 to 1080p, the tester's round-1
+  clips included): every bust and frozen picture stays still in every sample; every calm speaker is live (0.12.7 called
+  the 10%-motion speaker still in 58 of 58 samples). Stills moved in at most 14% of their pairs, speakers in at least 24%.
 - **framing.speaker_x** (preview_framing, capture_motion, render_final): where the caller knows the speaker sits in the
   source (an earlier render). A sample with no live face frames the face nearest it (within 12% of the width), even one
   the motion check took for a picture; a bust elsewhere is never framed. The audit flags it, and each setup reports
   `framed_at_speaker_x` and `still_spots` (where the ignored still faces sat) so Clips can choose the place.
-- Tests: `test_a_calm_speaker_behind_a_microphone_is_a_person` (fails on 0.12.7), `test_speaker_x_frames_the_speaker_never_the_bust`.
+- Tests: `test_a_calm_speaker_behind_a_microphone_is_a_person` (fails on 0.12.7; its bust flickers ~0.8 on a flat
+  black studio, the tester's round-1 failure), `test_speaker_x_frames_the_speaker_never_the_bust`.
 
 # Release: 0.12.7 (a speaker who talks with a still head is a live face, not a statue)
 
