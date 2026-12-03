@@ -25,6 +25,15 @@ only his mouth moving, was called "a face that never moves" in 88 of 90 samples,
 mean of the whole face box: median 1.0 on such footage against 0.01 for a frozen picture). The face region is compared
 as a STILL_CELLS x STILL_CELLS grid; when its most-changed cell changes by at least STILL_CELL_DIFF and by more than
 STILL_NOISE_K times the frame's own noise (the median cell change over the whole frame), the face moved.
+wizard-os#1275: on the TSR set (near-black studio, James seated, a large microphone in front of his mouth, his head
+nearly still while he looks down and talks) the mouth is hidden, and only eyes, brows and small head moves are left:
+about 1.2 grey levels in a cell, under STILL_CELL_DIFF, so 0.12.7 still called him "a face that never moves" in 85 of 88
+samples. A cell that changes by STILL_CELL_REL of the face's own contrast (its grey standard deviation) also counts
+(rebuilt set: speaker median 0.058, a marble bust 0.002, p90 0.006), and a face is live when it moves in at least
+STILL_LIVE_SHARE of its sampled pairs (not only in most of them): a person does now and then, a bust never.
+--framing speaker_x (wizard-os#1275): where the caller knows the speaker sits (an earlier render of the same footage):
+a sample with no live face frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the
+motion check called still, and the audit says so; a bust elsewhere in the frame is still never framed.
 
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
@@ -52,6 +61,10 @@ STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region 
 STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as this many cells across and down
 STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
 STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
+STILL_CELL_REL = 0.04   # wizard-os#1275: ... or this share of the face region's own contrast (grey std): a dark, calm face
+STILL_CELL_FLOOR = 0.3  # ... but never under this many grey levels (codec flicker on a flat face)
+STILL_LIVE_SHARE = 0.25  # a face that moves in at least this share of its sampled pairs is live
+SPEAKER_X_NEAR = 0.12   # framing speaker_x: a face this close (share of the source width) is the speaker
 NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
 
@@ -151,13 +164,26 @@ def cell_change(ga, gb, box, width) -> float | None:
     return max(means) if means else None
 
 
+def region_contrast(g, box, width) -> float:
+    """The grey standard deviation of the face region in one frame (how much a moving feature can change it)."""
+    k = GREY_WIDTH / width
+    x0, y0 = max(0, int(box[0] * k)), max(0, int(box[1] * k))
+    x1, y1 = min(g.shape[1], int((box[0] + box[2]) * k) + 1), min(g.shape[0], int((box[1] + box[3]) * k) + 1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return 0.0
+    return float(g[y0:y1, x0:x1].std())
+
+
 def part_moved(ga, gb, box, width, noise=None) -> bool:
-    """Part of the face changed (wizard-os#1268): its most-changed cell clears both STILL_CELL_DIFF and the frame's noise."""
+    """Part of the face changed (wizard-os#1268): its most-changed cell clears the frame's noise and either
+    STILL_CELL_DIFF or (wizard-os#1275) STILL_CELL_REL of the face's own contrast."""
     cell = cell_change(ga, gb, box, width)
     if cell is None:
         return False
     noise = frame_noise(ga, gb) if noise is None else noise
-    return cell >= max(STILL_CELL_DIFF, STILL_NOISE_K * noise)
+    if cell < max(STILL_CELL_FLOOR, STILL_NOISE_K * noise):
+        return False
+    return cell >= STILL_CELL_DIFF or cell >= STILL_CELL_REL * region_contrast(ga, box, width)
 
 
 def change(a, b, diff) -> float:
@@ -172,7 +198,8 @@ def change(a, b, diff) -> float:
 
 def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
     """{(frame index, row index)} of faces that never move: seen >= STILL_MIN_SEEN times in one place within
-    STILL_WINDOW_S whose median change between consecutive sightings is under STILL_PATCH_DIFF. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
+    STILL_WINDOW_S that moved (change >= STILL_PATCH_DIFF, or part of it moved) in under STILL_LIVE_SHARE of its
+    consecutive sightings. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
     frames = sorted(found)
     out = set()
     noises = {}
@@ -202,8 +229,9 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
                 if c < STILL_PATCH_DIFF and part_moved(greys[a], greys[b], found[a][i_a], width, noise(a, b)):
                     c = STILL_PATCH_DIFF
                 changes.append(c)
-            changes.sort()
-            if changes[len(changes) // 2] < STILL_PATCH_DIFF:
+            moved = sum(1 for c in changes if c >= STILL_PATCH_DIFF)
+            # wizard-os#1275: live when it moves in a fair share of the pairs (a calm speaker), still when it never does
+            if moved < STILL_LIVE_SHARE * len(changes):
                 out.add((f, i))
     return out
 
@@ -255,11 +283,12 @@ def main() -> None:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--canvas", default="1080x1920")
     ap.add_argument("--caption-top", type=int, required=True, help="caption safe_rect top on the output canvas")
-    ap.add_argument("--framing", type=Path, help="optional JSON {targets: {segment: largest|left|right|center}, new_setup_at: [segment]}")
+    ap.add_argument("--framing", type=Path, help="optional JSON {targets: {segment: largest|left|right|center}, new_setup_at: [segment], speaker_x: source px}")
     a = ap.parse_args()
     framing = json.loads(a.framing.read_text()) if a.framing else {}
     targets = {int(k): v for k, v in (framing.get("targets") or {}).items()}
     breaks = set(int(k) for k in framing.get("new_setup_at") or [])
+    speaker_x = framing.get("speaker_x")
     import cv2
     cw_out, ch_out = (int(v) for v in a.canvas.split("x"))
     aspect, cap_frac = cw_out / ch_out, a.caption_top / ch_out
@@ -297,6 +326,16 @@ def main() -> None:
     still = still_faces(found, greys, {f: f / float(fps) for f in found}, W)
     ignored = {f: [r for i, r in enumerate(found[f]) if (f, i) in still] for f in found}
     found = {f: [r for i, r in enumerate(found[f]) if (f, i) not in still] for f in found}
+    at_speaker = set()
+    if speaker_x is not None:
+        # wizard-os#1275: no live face here, but the caller knows where the speaker sits: frame the face there
+        for f in found:
+            near = [r for r in ignored[f] if abs(r[0] + r[2] / 2 - float(speaker_x)) <= SPEAKER_X_NEAR * W]
+            if not found[f] and near:
+                pick = min(near, key=lambda r: abs(r[0] + r[2] / 2 - float(speaker_x)))
+                found[f] = [pick]
+                ignored[f] = [r for r in ignored[f] if r is not pick]
+                at_speaker.add(f)
     def choose(k, faces):
         """The face this segment frames: the largest (default), or the operator's per-segment speaker choice."""
         mode = targets.get(k, "largest")
@@ -339,6 +378,8 @@ def main() -> None:
                 continue
             faces = face(k, f)
             row = {"segment": k, "target": targets.get(k, "largest"), "source_frame": f, "source_s": round(f / float(fps), 3), "faces": len(faces)}
+            if f in at_speaker:
+                row["framed_at_speaker_x"] = True
             if ignored.get(f):
                 row["still_faces_ignored"] = [[round(v, 1) for v in r[:4]] for r in ignored[f]]
             if faces:
@@ -355,7 +396,11 @@ def main() -> None:
             rows.append(row)
         detected = sum(1 for r in rows if r["faces"])
         stills = sum(1 for r in rows if r.get("still_faces_ignored"))
+        placed = sum(1 for r in rows if r.get("framed_at_speaker_x"))
         flags = []
+        if placed:
+            flags.append(f"{placed} of {len(rows)} samples framed the face at the known speaker place (x {float(speaker_x):.0f}) "
+                         f"that the motion check alone would have taken for a still picture")
         if not detected:
             flags.append(f"no live face found: centered crop (a face that never moves, like a bust or statue, was seen in "
                          f"{stills} of {len(rows)} samples and ignored)" if stills else "no face found: centered crop")
@@ -403,9 +448,22 @@ def main() -> None:
         # wizard-os#1244: where no live face was found (turned away, only hands, half a face): the setup still passes on
         # its other samples, so the caller gets the places to cover with a picture ([segment, source seconds]).
         missed = [[r["segment"], r["source_s"]] for r in rows if not r["faces"]]
+        # wizard-os#1275: where the faces the motion check called still sat (a bust, or a speaker it misjudged), so the
+        # caller can ask again with speaker_x at a place it knows is the speaker
+        spots = []
+        for r in rows:
+            for x0, _, w0, _ in r.get("still_faces_ignored") or []:
+                cx = x0 + w0 / 2
+                near = next((c for c in spots if abs(c["xs"][0] - cx) <= SPEAKER_X_NEAR * W), None)
+                if near is None:
+                    spots.append({"xs": [cx], "ws": [w0]})
+                else:
+                    near["xs"].append(cx); near["ws"].append(w0)
+        still_spots = sorted(({"x": round(sorted(c["xs"])[len(c["xs"]) // 2], 1), "w": round(sorted(c["ws"])[len(c["ws"]) // 2], 1),
+                               "seen": len(c["xs"])} for c in spots), key=lambda c: -c["seen"])[:6]
         summary["setups"].append({"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": len(rows),
-                                  "missed_s": missed, "sample_step_s": round(step, 3),
-                                  "detected": detected, "still_faces_ignored": stills, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
+                                  "missed_s": missed, "sample_step_s": round(step, 3), "still_spots": still_spots,
+                                  "detected": detected, "still_faces_ignored": stills, "framed_at_speaker_x": placed, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags})
         summary["pass"] = summary["pass"] and passed

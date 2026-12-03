@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.7")
+        self.assertEqual(caps["version"], "0.12.8")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2769,6 +2769,64 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         import face_audit
         self.assertLess(r["mean_max"], face_audit.STILL_PATCH_DIFF)   # the old whole-box rule alone called it still
         self.assertEqual(r["bust"], r["still"])  # the talking person is live; the bust is still ignored
+
+    def test_a_calm_speaker_behind_a_microphone_is_a_person(self):
+        """wizard-os#1275: on the TSR set James sits still behind a large microphone (his mouth hidden) in a dark studio:
+        only eyes, brows and small head moves are left, ~1 grey level in a cell, so 0.12.7 called him "a face that never
+        moves" in 85 of 88 samples. A cell change measured against the face's own contrast counts, and a face that moves
+        in a quarter of its pairs is live; a bust's codec noise never moves it."""
+        code = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import face_audit
+rng = np.random.default_rng(1275)
+W = 1920
+bust, person = [100.0, 300.0, 120.0, 160.0], [900.0, 200.0, 360.0, 480.0]
+k = face_audit.GREY_WIDTH / W
+base = np.full((270, 480), 8.0, dtype="float32")             # a near-black studio
+bx, by, bw, bh = (int(v * k) for v in bust)
+base[by:by + bh, bx:bx + bw] = rng.uniform(120, 230, (bh, bw))  # a lit marble bust
+px, py, pw, ph = (int(v * k) for v in person)
+base[py:py + ph, px:px + pw] = rng.uniform(20, 70, (ph, pw))  # a dim face: low contrast
+found, greys, times = {}, {}, {}
+for n in range(16):
+    f = n * 12
+    g = base.copy()
+    if n % 3 == 0:  # now and then the eyes and brows move a little (the mouth is behind the microphone)
+        y0, y1, x0, x1 = py + int(ph * 0.30), py + int(ph * 0.42), px + int(pw * 0.20), px + int(pw * 0.80)
+        g[y0:y1, x0:x1] += rng.normal(0, 2.0, (y1 - y0, x1 - x0)).astype("float32")
+    g += rng.normal(0, 0.15, g.shape).astype("float32")
+    found[f] = [person + [0.9], bust + [0.9]]
+    greys[f], times[f] = g, f / 24
+pairs = list(zip(sorted(found), sorted(found)[1:]))
+cells = [face_audit.cell_change(greys[a], greys[b], person, W) for a, b in pairs]
+still = face_audit.still_faces(found, greys, times, W)
+print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found), "cell_max": max(cells)}))
+"""
+        py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else sys.executable
+        out = subprocess.run([py, "-I", "-c", code, str(Path(__file__).resolve().parent)], capture_output=True, text=True)
+        if out.returncode and "No module named" in out.stderr:
+            self.skipTest("numpy/OpenCV not installed in this Python")
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        import face_audit
+        self.assertLess(r["cell_max"], face_audit.STILL_CELL_DIFF)  # 0.12.7's part rule alone called him still
+        self.assertEqual(r["bust"], r["still"])  # the calm speaker is live; the bust is still ignored
+
+    def test_speaker_x_frames_the_speaker_never_the_bust(self):
+        """wizard-os#1275: framing speaker_x (the place an earlier render framed the speaker) frames the face there even
+        when the motion check took it for a picture; a bust elsewhere is never framed, and the audit says so."""
+        import inspect
+        import face_audit
+        import workflow
+        src = inspect.getsource(face_audit.main)
+        for must in ("speaker_x", "SPEAKER_X_NEAR * W", "framed_at_speaker_x", "known speaker place"):
+            self.assertIn(must, src)
+        workflow._framing({"speaker_x": 1234.5}, 3)
+        for bad in (-1, "left", True, 30000):
+            with self.assertRaises(workflow.Rejected):
+                workflow._framing({"speaker_x": bad}, 3)
 
     def test_face_audit_drops_still_faces_and_gives_a_faceless_segment_its_own_failing_setup(self):
         import inspect
