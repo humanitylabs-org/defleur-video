@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.6")
+        self.assertEqual(caps["version"], "0.12.7")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2729,6 +2729,46 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         self.assertEqual(r["bust"], r["still"])  # every bust sighting, never the person
         self.assertEqual([], r["two"])           # seen only twice in one place: too little to call it still
         self.assertEqual([], r["moved"])         # a real move of the whole face counts
+
+    def test_a_still_head_that_talks_is_a_person(self):
+        """wizard-os#1268: James looking down while he talks (head still, only the mouth moving) was called "a face that
+        never moves" in 88 of 90 samples: the mouth barely changes the mean of the whole face box. A changing part of the
+        face (one grid cell well above the frame's own noise) is movement; a bust's codec noise is not."""
+        code = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import face_audit
+rng = np.random.default_rng(1268)
+W = 1920
+bust, person = [100.0, 300.0, 120.0, 160.0], [900.0, 200.0, 360.0, 480.0]
+base = rng.uniform(0, 255, (270, 480)).astype("float32")
+k = face_audit.GREY_WIDTH / W
+found, greys, times = {}, {}, {}
+px, py, pw, ph = (int(v * k) for v in person)
+for n in range(12):
+    f = n * 12
+    g = base.copy()
+    # only the mouth (a small patch low in the face) changes; the whole-box mean stays under STILL_PATCH_DIFF
+    y0, y1, x0, x1 = py + int(ph * 0.74), py + int(ph * 0.80), px + int(pw * 0.42), px + int(pw * 0.58)
+    g[y0:y1, x0:x1] = rng.uniform(0, 255, (y1 - y0, x1 - x0))
+    g += rng.normal(0, 0.4, g.shape).astype("float32")
+    found[f] = [person + [0.9], bust + [0.9]]
+    greys[f], times[f] = g, f / 24
+pairs = [(a, b) for a, b in zip(sorted(found), sorted(found)[1:])]
+means = [face_audit.region_diff(greys[a], greys[b], person, W) for a, b in pairs]
+still = face_audit.still_faces(found, greys, times, W)
+print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found), "mean_max": max(means)}))
+"""
+        py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else sys.executable
+        out = subprocess.run([py, "-I", "-c", code, str(Path(__file__).resolve().parent)], capture_output=True, text=True)
+        if out.returncode and "No module named" in out.stderr:
+            self.skipTest("numpy/OpenCV not installed in this Python")
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        import face_audit
+        self.assertLess(r["mean_max"], face_audit.STILL_PATCH_DIFF)   # the old whole-box rule alone called it still
+        self.assertEqual(r["bust"], r["still"])  # the talking person is live; the bust is still ignored
 
     def test_face_audit_drops_still_faces_and_gives_a_faceless_segment_its_own_failing_setup(self):
         import inspect

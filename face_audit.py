@@ -20,6 +20,11 @@ difference of the same face region in the two frames; a centre or size change >=
 move). The detector's own box jitter of a few pixels is not movement. Measured on real interview footage: a person's
 median change is 7-25, a still bust overlaid on the same footage 0.
 A face seen fewer times is kept.
+A face also moves when only PART of it changes (wizard-os#1268: James looking down while he talks, his head still and
+only his mouth moving, was called "a face that never moves" in 88 of 90 samples, because the mouth barely changes the
+mean of the whole face box: median 1.0 on such footage against 0.01 for a frozen picture). The face region is compared
+as a STILL_CELLS x STILL_CELLS grid; when its most-changed cell changes by at least STILL_CELL_DIFF and by more than
+STILL_NOISE_K times the frame's own noise (the median cell change over the whole frame), the face moved.
 
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
@@ -44,6 +49,10 @@ STILL_WINDOW_S = 8.0   # sightings compared within this many seconds of each oth
 STILL_MIN_SEEN = 3     # a face must be seen this often in one place before it can be called still
 STILL_SHIFT = 0.1      # centre or size change, as a fraction of the face width, that counts as movement by itself
 STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region that counts as movement
+STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as this many cells across and down
+STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
+STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
+NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
 
 def even(v: float) -> int:
@@ -112,6 +121,45 @@ def region_diff(ga, gb, box, width) -> float | None:
     return float(abs(ga[y0:y1, x0:x1] - gb[y0:y1, x0:x1]).mean())
 
 
+def _cell_means(d, rows: int, cols: int) -> list[float]:
+    h, w = d.shape[:2]
+    out = []
+    for r in range(rows):
+        for c in range(cols):
+            cell = d[h * r // rows:h * (r + 1) // rows, w * c // cols:w * (c + 1) // cols]
+            if cell.size:
+                out.append(float(cell.mean()))
+    return out
+
+
+def frame_noise(ga, gb) -> float:
+    """The frame's own change between two samples: the median cell change over the whole frame (codec and sensor noise
+    on a static set; most of an interview frame doesn't move)."""
+    means = sorted(_cell_means(abs(ga - gb), NOISE_GRID[1], NOISE_GRID[0]))
+    return means[len(means) // 2] if means else 0.0
+
+
+def cell_change(ga, gb, box, width) -> float | None:
+    """wizard-os#1268: the largest mean grey change of one cell of the face region (a talking mouth in a still head),
+    or None when the region is too small to split."""
+    k = GREY_WIDTH / width
+    x0, y0 = max(0, int(box[0] * k)), max(0, int(box[1] * k))
+    x1, y1 = min(ga.shape[1], int((box[0] + box[2]) * k) + 1), min(ga.shape[0], int((box[1] + box[3]) * k) + 1)
+    if x1 - x0 < 2 * STILL_CELLS or y1 - y0 < 2 * STILL_CELLS:
+        return None
+    means = _cell_means(abs(ga[y0:y1, x0:x1] - gb[y0:y1, x0:x1]), STILL_CELLS, STILL_CELLS)
+    return max(means) if means else None
+
+
+def part_moved(ga, gb, box, width, noise=None) -> bool:
+    """Part of the face changed (wizard-os#1268): its most-changed cell clears both STILL_CELL_DIFF and the frame's noise."""
+    cell = cell_change(ga, gb, box, width)
+    if cell is None:
+        return False
+    noise = frame_noise(ga, gb) if noise is None else noise
+    return cell >= max(STILL_CELL_DIFF, STILL_NOISE_K * noise)
+
+
 def change(a, b, diff) -> float:
     """How much a face changed between two sightings in the same place: the mean grey difference of its region, or
     infinity for a real move (centre or size change >= STILL_SHIFT of its width) or when the pixels can't be compared."""
@@ -127,6 +175,13 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
     STILL_WINDOW_S whose median change between consecutive sightings is under STILL_PATCH_DIFF. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
     frames = sorted(found)
     out = set()
+    noises = {}
+
+    def noise(a, b):
+        if (a, b) not in noises:
+            noises[(a, b)] = frame_noise(greys[a], greys[b])
+        return noises[(a, b)]
+
     for f in frames:
         for i, row in enumerate(found[f]):
             same = [(f, i)]
@@ -140,8 +195,14 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
                 continue
             # Consecutive sightings in time; the median change, so one noisy frame (a keyframe, a flash) decides nothing.
             same.sort()
-            changes = sorted(change(found[a][i_a], found[b][i_b], region_diff(greys[a], greys[b], found[a][i_a], width))
-                             for (a, i_a), (b, i_b) in zip(same, same[1:]))
+            changes = []
+            for (a, i_a), (b, i_b) in zip(same, same[1:]):
+                c = change(found[a][i_a], found[b][i_b], region_diff(greys[a], greys[b], found[a][i_a], width))
+                # wizard-os#1268: a still head whose mouth moves is a person talking, not a statue
+                if c < STILL_PATCH_DIFF and part_moved(greys[a], greys[b], found[a][i_a], width, noise(a, b)):
+                    c = STILL_PATCH_DIFF
+                changes.append(c)
+            changes.sort()
             if changes[len(changes) // 2] < STILL_PATCH_DIFF:
                 out.add((f, i))
     return out
