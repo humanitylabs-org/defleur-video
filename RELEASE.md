@@ -1,23 +1,21 @@
-# Release: 0.12.8 (a calm speaker behind a microphone is a live face; framing can name where the speaker sits)
+# Release: 0.12.8 (framing can name where the speaker sits: he is framed there, a bust never)
 
 For humanitylabs-org/wizard-os#1275 (a bug fix, on for everyone). After 0.12.7 the trickster restyles #2 and #3 still
 cropped James out: the face check called him "a face that never moves" in 85 of 88 samples. On the TSR set he sits in a
-near-black studio behind a large microphone that hides his mouth, his head nearly still while he looks down and talks,
-so only his eyes, brows and small head moves change: about 1.2 grey levels in a cell, under 0.12.7's 1.5.
+near-black studio behind a large microphone that hides his mouth, his head nearly still while he looks down and talks.
 
-- **A calm face is live.** A face cell that changes by at least 0.9 grey levels, twice as much as the face as a whole
-  and more than 3x the frame's noise, also counts as movement (a living face changes in one place; a bust or picture's
-  codec flicker is spread evenly over it, and on a flat black studio the frame noise reads 0), and a face is live when it
-  moves in at least a fifth of its sampled pairs (not only in most of them). On 63 rebuilt clips (busts, frozen
-  pictures and calm speakers behind a microphone, flat and noisy black studios, 960x540 to 1080p, the tester's round-1
-  clips included): every bust and frozen picture stays still in every sample; every calm speaker is live (0.12.7 called
-  the 10%-motion speaker still in 58 of 58 samples). Stills moved in at most 14% of their pairs, speakers in at least 24%.
+- **The still-face rule stays 0.12.7's.** Two tries at loosening it (a calm face counts as live) framed busts and frozen
+  pictures as soon as camera noise or codec flicker was added (tester rounds 1 and 2). Measured on 249 faces in 160
+  clips, burst-averaged and at lags from 1 frame to 8 s: the calmest speakers change less (0.5-0.6 grey levels a cell
+  per 0.5 s) than a still bust under ordinary camera noise (0.7-0.9), so no motion threshold can separate them. A bust,
+  statue or picture is ignored exactly as before; nothing changes for a call without `speaker_x`.
 - **framing.speaker_x** (preview_framing, capture_motion, render_final): where the caller knows the speaker sits in the
-  source (an earlier render). A sample with no live face frames the face nearest it (within 12% of the width), even one
-  the motion check took for a picture; a bust elsewhere is never framed. The audit flags it, and each setup reports
-  `framed_at_speaker_x` and `still_spots` (where the ignored still faces sat) so Clips can choose the place.
-- Tests: `test_a_calm_speaker_behind_a_microphone_is_a_person` (fails on 0.12.7; its bust flickers ~0.8 on a flat
-  black studio, the tester's round-1 failure), `test_speaker_x_frames_the_speaker_never_the_bust`.
+  source (Clips: the crop of an earlier render of the same footage). Each sample frames the face nearest that place
+  (within 12% of the width), even one the motion check took for a picture, and sets every other face aside, so a bust
+  is never framed, even one whose noise made it look live; a sample with nobody at that place frames nobody and is
+  reported in `no_face_samples`. The audit flags it, and each setup reports `framed_at_speaker_x` and `still_spots`
+  (where the ignored still faces sat) so Clips can ask again at the place it knows.
+- Tests: `test_speaker_x_frames_the_speaker_never_the_bust`, `test_a_flickering_bust_on_a_black_studio_stays_still`.
 
 # Release: 0.12.7 (a speaker who talks with a still head is a live face, not a statue)
 

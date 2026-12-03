@@ -1402,7 +1402,7 @@ def check_framing(framing):
     "which person each kept segment frames in a two-person shot. framing (optional): {'targets': {'<kept segment index>': "
     "'largest'|'left'|'right'|'center'}, 'new_setup_at': [kept segment index], 'speaker_x': source px}; segments are numbered from 0 in the kept "
     "order (apply_cuts reports kept_segments). speaker_x (optional): where the speaker sits in the source frame (an earlier render's crop "
-    "centre); a sample with no live face frames the face nearest it, even a still one. Each setup gets ONE fixed crop (no animated pans, per James' contract); a "
+    "centre); each sample frames the face nearest it, even one the motion check took for a still picture, and never a face elsewhere (a bust); a sample with nobody there frames nobody. Each setup gets ONE fixed crop (no animated pans, per James' contract); a "
     "change of target starts a new setup. Returns a run_id; call get_status until 'done', then look at each evidence_image."))
 def preview_framing(project_id: str, ctx: Context, framing: dict | None = None) -> dict:
     def go():

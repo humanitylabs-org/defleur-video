@@ -25,18 +25,10 @@ only his mouth moving, was called "a face that never moves" in 88 of 90 samples,
 mean of the whole face box: median 1.0 on such footage against 0.01 for a frozen picture). The face region is compared
 as a STILL_CELLS x STILL_CELLS grid; when its most-changed cell changes by at least STILL_CELL_DIFF and by more than
 STILL_NOISE_K times the frame's own noise (the median cell change over the whole frame), the face moved.
-wizard-os#1275: on the TSR set (near-black studio, James seated, a large microphone in front of his mouth, his head
-nearly still while he looks down and talks) the mouth is hidden, and only eyes, brows and small head moves are left:
-about 1-1.2 grey levels in a cell, under STILL_CELL_DIFF, so 0.12.7 still called him "a face that never moves" in 85 of 88
-samples. A still picture flickers too (codec noise on a textured face: 0.6-1.2 in a cell, and on a flat black studio the
-frame's own noise reads 0), but evenly over the whole face, while a living face changes in one place. So a cell that
-changes by at least STILL_CELL_FLOOR, by STILL_CELL_LOCAL times the face's mean change and by more than the frame noise
-also counts, and a face is live when it moves in at least STILL_LIVE_SHARE of its sampled pairs (a person does now and
-then; a bust never). Measured on 52 rebuilt clips (busts, frozen pictures and calm speakers, flat and noisy black
-studios, 960x540 to 1080p): stills moved in at most 14% of their pairs, calm speakers in at least 24%.
 --framing speaker_x (wizard-os#1275): where the caller knows the speaker sits (an earlier render of the same footage):
-a sample with no live face frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the
-motion check called still, and the audit says so; a bust elsewhere in the frame is still never framed.
+each sample frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the motion check
+called still, and sets every other face aside, so a bust elsewhere in the frame is never framed, even one whose camera
+noise made it look live; a sample with nobody at that place frames nobody. The audit says so (framed_at_speaker_x).
 
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
@@ -64,9 +56,6 @@ STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region 
 STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as this many cells across and down
 STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
 STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
-STILL_CELL_FLOOR = 0.9  # wizard-os#1275: ... or at least this much (mean grey level) in one cell
-STILL_CELL_LOCAL = 2.0  # ... when that cell changed this many times more than the face as a whole (one place, not flicker)
-STILL_LIVE_SHARE = 0.2  # a face that moves in at least this share of its sampled pairs is live
 SPEAKER_X_NEAR = 0.12   # framing speaker_x: a face this close (share of the source width) is the speaker
 NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
@@ -168,16 +157,12 @@ def cell_change(ga, gb, box, width) -> float | None:
 
 
 def part_moved(ga, gb, box, width, noise=None) -> bool:
-    """Part of the face changed (wizard-os#1268): its most-changed cell clears the frame's noise and STILL_CELL_DIFF, or
-    (wizard-os#1275) STILL_CELL_FLOOR while changing STILL_CELL_LOCAL times more than the face as a whole."""
+    """Part of the face changed (wizard-os#1268): its most-changed cell clears both STILL_CELL_DIFF and the frame's noise."""
     cell = cell_change(ga, gb, box, width)
     if cell is None:
         return False
     noise = frame_noise(ga, gb) if noise is None else noise
-    if cell < max(STILL_CELL_FLOOR, STILL_NOISE_K * noise):
-        return False
-    whole = region_diff(ga, gb, box, width) or 0.0
-    return cell >= STILL_CELL_DIFF or cell >= STILL_CELL_LOCAL * whole
+    return cell >= max(STILL_CELL_DIFF, STILL_NOISE_K * noise)
 
 
 def change(a, b, diff) -> float:
@@ -192,8 +177,7 @@ def change(a, b, diff) -> float:
 
 def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
     """{(frame index, row index)} of faces that never move: seen >= STILL_MIN_SEEN times in one place within
-    STILL_WINDOW_S that moved (change >= STILL_PATCH_DIFF, or part of it moved) in under STILL_LIVE_SHARE of its
-    consecutive sightings. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
+    STILL_WINDOW_S whose median change between consecutive sightings is under STILL_PATCH_DIFF. found: frame -> rows [x, y, w, h, score]; greys: frame -> grey."""
     frames = sorted(found)
     out = set()
     noises = {}
@@ -223,11 +207,41 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
                 if c < STILL_PATCH_DIFF and part_moved(greys[a], greys[b], found[a][i_a], width, noise(a, b)):
                     c = STILL_PATCH_DIFF
                 changes.append(c)
-            moved = sum(1 for c in changes if c >= STILL_PATCH_DIFF)
-            # wizard-os#1275: live when it moves in a fair share of the pairs (a calm speaker), still when it never does
-            if moved < STILL_LIVE_SHARE * len(changes):
+            changes.sort()
+            if changes[len(changes) // 2] < STILL_PATCH_DIFF:
                 out.add((f, i))
     return out
+
+
+def frame_at_speaker(found: dict, ignored: dict, speaker_x, width: int) -> set:
+    """wizard-os#1275: framing speaker_x, where the caller knows the speaker sits (an earlier render of this footage).
+    In each sample, the face nearest speaker_x (within SPEAKER_X_NEAR of the width), live or still, is the one framed,
+    and every other face there is set aside with the still ones: motion alone can't tell a speaker who sits nearly
+    still behind a microphone from a bust or a picture once camera noise and codec flicker are as large as his movement
+    (a noisy bust can even look live), so the known place decides. A sample with no face near that place frames nobody
+    (it is reported as a sample without a face, for the caller to cover or refuse) rather than whatever looked live
+    elsewhere. found/ignored: frame -> rows, changed in place. Returns the frames the known place decided."""
+    placed = set()
+    if speaker_x is None:
+        return placed
+    x = float(speaker_x)
+    dist = lambda r: abs(r[0] + r[2] / 2 - x)
+    for f in found:
+        live, still = found[f], ignored.get(f) or []
+        near = [r for r in live + still if dist(r) <= SPEAKER_X_NEAR * width]
+        if not near:
+            if live:
+                found[f], ignored[f] = [], still + live
+                placed.add(f)
+            continue
+        pick = min(near, key=dist)
+        others = [r for r in live + still if r is not pick]
+        if pick in live and not [r for r in live if r is not pick]:
+            continue  # the motion check already framed him alone
+        found[f] = [pick]
+        ignored[f] = others
+        placed.add(f)
+    return placed
 
 
 def plan_crop(boxes, width, height, aspect, cap_frac):
@@ -320,16 +334,7 @@ def main() -> None:
     still = still_faces(found, greys, {f: f / float(fps) for f in found}, W)
     ignored = {f: [r for i, r in enumerate(found[f]) if (f, i) in still] for f in found}
     found = {f: [r for i, r in enumerate(found[f]) if (f, i) not in still] for f in found}
-    at_speaker = set()
-    if speaker_x is not None:
-        # wizard-os#1275: no live face here, but the caller knows where the speaker sits: frame the face there
-        for f in found:
-            near = [r for r in ignored[f] if abs(r[0] + r[2] / 2 - float(speaker_x)) <= SPEAKER_X_NEAR * W]
-            if not found[f] and near:
-                pick = min(near, key=lambda r: abs(r[0] + r[2] / 2 - float(speaker_x)))
-                found[f] = [pick]
-                ignored[f] = [r for r in ignored[f] if r is not pick]
-                at_speaker.add(f)
+    at_speaker = frame_at_speaker(found, ignored, speaker_x, W)
     def choose(k, faces):
         """The face this segment frames: the largest (default), or the operator's per-segment speaker choice."""
         mode = targets.get(k, "largest")
@@ -394,7 +399,7 @@ def main() -> None:
         flags = []
         if placed:
             flags.append(f"{placed} of {len(rows)} samples framed the face at the known speaker place (x {float(speaker_x):.0f}) "
-                         f"that the motion check alone would have taken for a still picture")
+                         f"instead of what the motion check alone would have framed (a still picture, or nothing)")
         if not detected:
             flags.append(f"no live face found: centered crop (a face that never moves, like a bust or statue, was seen in "
                          f"{stills} of {len(rows)} samples and ignored)" if stills else "no face found: centered crop")

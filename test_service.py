@@ -2770,12 +2770,10 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
         self.assertLess(r["mean_max"], face_audit.STILL_PATCH_DIFF)   # the old whole-box rule alone called it still
         self.assertEqual(r["bust"], r["still"])  # the talking person is live; the bust is still ignored
 
-    def test_a_calm_speaker_behind_a_microphone_is_a_person(self):
-        """wizard-os#1275: on the TSR set James sits still behind a large microphone (his mouth hidden) in a dark studio:
-        only eyes, brows and small head moves are left, ~1 grey level in a cell, so 0.12.7 called him "a face that never
-        moves" in 85 of 88 samples. A cell that changes in one place (twice the face's mean change) counts, and a face
-        that moves in a fifth of its pairs is live. A bust's codec flicker on a flat black studio (frame noise 0) is spread
-        over the whole face, so it never counts (the tester's round-1 failure: 0.79 against a 0.78 threshold)."""
+    def test_a_flickering_bust_on_a_black_studio_stays_still(self):
+        """wizard-os#1275: the still rule stays 0.12.7's. A bust's codec flicker and camera noise (about 0.8 grey levels
+        in a cell, on a flat black studio whose frame noise reads 0) never makes it a person: two earlier tries that
+        loosened the rule for a calm speaker framed exactly this bust (tester rounds 1 and 2)."""
         code = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
@@ -2783,30 +2781,24 @@ import numpy as np
 import face_audit
 rng = np.random.default_rng(1275)
 W = 1920
-bust, person = [100.0, 300.0, 120.0, 160.0], [900.0, 200.0, 360.0, 480.0]
+bust = [100.0, 300.0, 120.0, 160.0]
 k = face_audit.GREY_WIDTH / W
 base = np.full((270, 480), 8.0, dtype="float32")             # a flat near-black studio: the frame's noise is 0
 bx, by, bw, bh = (int(v * k) for v in bust)
 base[by:by + bh, bx:bx + bw] = rng.uniform(120, 230, (bh, bw))  # a lit marble bust
-px, py, pw, ph = (int(v * k) for v in person)
-base[py:py + ph, px:px + pw] = rng.uniform(20, 70, (ph, pw))  # a dim face
 found, greys, times = {}, {}, {}
 for n in range(16):
     f = n * 12
     g = base.copy()
-    # the bust's codec flicker: about 0.8 grey levels everywhere on it, every sample
-    g[by:by + bh, bx:bx + bw] += rng.normal(0, 1.0, (bh, bw)).astype("float32")
-    if n % 3 == 0:  # now and then the eyes and brows move a little (the mouth is behind the microphone)
-        y0, y1, x0, x1 = py + int(ph * 0.27), py + int(ph * 0.48), px + int(pw * 0.26), px + int(pw * 0.48)
-        g[y0:y1, x0:x1] += rng.normal(0, 1.6, (y1 - y0, x1 - x0)).astype("float32")
-    found[f] = [person + [0.9], bust + [0.9]]
+    g[by:by + bh, bx:bx + bw] += rng.normal(0, 1.0, (bh, bw)).astype("float32")  # flicker on it, every sample
+    if n % 2:  # and now and then a blocky codec refresh in one place of it
+        g[by:by + bh // 4, bx:bx + bw // 4] += 0.9
+    found[f] = [bust + [0.9]]
     greys[f], times[f] = g, f / 24
 pairs = list(zip(sorted(found), sorted(found)[1:]))
-cells = [face_audit.cell_change(greys[a], greys[b], person, W) for a, b in pairs]
-bust_cells = [face_audit.cell_change(greys[a], greys[b], bust, W) for a, b in pairs]
+cells = [face_audit.cell_change(greys[a], greys[b], bust, W) for a, b in pairs]
 still = face_audit.still_faces(found, greys, times, W)
-print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found), "cell_max": max(cells),
-                  "bust_cell": sorted(bust_cells)[len(bust_cells) // 2]}))
+print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found), "cell": sorted(cells)[len(cells) // 2]}))
 """
         py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else sys.executable
         out = subprocess.run([py, "-I", "-c", code, str(Path(__file__).resolve().parent)], capture_output=True, text=True)
@@ -2814,19 +2806,42 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 1) for f in found),
             self.skipTest("numpy/OpenCV not installed in this Python")
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         r = json.loads(out.stdout.strip().splitlines()[-1])
-        import face_audit
-        self.assertLess(r["cell_max"], face_audit.STILL_CELL_DIFF)  # 0.12.7's part rule alone called him still
-        self.assertGreater(r["bust_cell"], 0.6)                    # the bust flickers about as much as round 1's
-        self.assertEqual(r["bust"], r["still"])  # the calm speaker is live; the flickering bust is still ignored
+        self.assertGreater(r["cell"], 0.7)             # it flickers as much as the tester's noisy busts
+        self.assertEqual(r["bust"], r["still"])        # and is still ignored in every sample
 
     def test_speaker_x_frames_the_speaker_never_the_bust(self):
-        """wizard-os#1275: framing speaker_x (the place an earlier render framed the speaker) frames the face there even
-        when the motion check took it for a picture; a bust elsewhere is never framed, and the audit says so."""
-        import inspect
+        """wizard-os#1275: framing speaker_x (where an earlier render framed the speaker) frames the still face at that
+        place, even one the motion check took for a picture; every other face (the bust, even when noise made it look
+        live) is set aside, and a sample with nobody at the place frames nobody."""
         import face_audit
         import workflow
-        src = inspect.getsource(face_audit.main)
-        for must in ("speaker_x", "SPEAKER_X_NEAR * W", "framed_at_speaker_x", "known speaker place"):
+        W = 1920
+        bust, speaker, other = [100.0, 300.0, 120.0, 160.0, 0.9], [1180.0, 250.0, 140.0, 180.0, 0.9], [600.0, 260.0, 150.0, 190.0, 0.9]
+
+        def run(speaker_x):
+            found = {0: [], 12: [], 24: [other]}
+            ignored = {0: [bust, speaker], 12: [bust, speaker], 24: [bust, speaker]}
+            placed = face_audit.frame_at_speaker(found, ignored, speaker_x, W)
+            return found, ignored, placed
+
+        found, ignored, placed = run(1250)
+        self.assertEqual(placed, {0, 12, 24})
+        self.assertEqual(found[0], [speaker])
+        self.assertEqual(ignored[0], [bust])          # the bust is never framed
+        self.assertEqual(found[24], [speaker])        # nor a face elsewhere that looked live (a bust in camera noise)
+        self.assertIn(other, ignored[24])
+        found = {0: [bust]}
+        ignored = {0: []}
+        self.assertEqual(face_audit.frame_at_speaker(found, ignored, 1250, W), {0})
+        self.assertEqual(found[0], [])                # nobody at the known place: a bust that looked live is not framed
+        found, ignored, placed = run(None)            # no known place: the motion check alone, as before
+        self.assertEqual(placed, set())
+        self.assertEqual((found[0], found[24]), ([], [other]))
+        found, ignored, placed = run(1700)            # a known place where nobody sits frames nobody
+        self.assertEqual(placed, {24})
+        self.assertEqual((found[0], found[12], found[24]), ([], [], []))
+        src = __import__("inspect").getsource(face_audit.main)
+        for must in ("frame_at_speaker(", "framed_at_speaker_x", "still_spots", "known speaker place"):
             self.assertIn(must, src)
         workflow._framing({"speaker_x": 1234.5}, 3)
         for bad in (-1, "left", True, 30000):
