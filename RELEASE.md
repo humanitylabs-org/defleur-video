@@ -1,3 +1,18 @@
+# Release: 0.12.7 (a speaker who talks with a still head is a live face, not a statue)
+
+For humanitylabs-org/wizard-os#1268 (a bug fix, on for everyone). Restyling trickster Shorts #2 and #3 failed: the face
+check called James's own face "a face that never moves (a bust, statue or picture)" in 88 of 90 samples while he looked
+down and talked. The still-face rule (wizard-os#1128) looked only at the MEAN change of the whole face box, which a
+talking mouth in a still head barely moves.
+
+- **Part of a face moving counts.** `face_audit.still_faces` also splits each face into a 4x4 grid; when its most-changed
+  cell changes by at least 1.5 grey levels and by more than 3x the frame's own noise (the median cell change over the
+  whole frame), the face moved. A bust, statue or picture still changes only as much as the codec noise and stays ignored.
+- Measured with this image's own face audit on real interview footage (1280x720, head held still, only the lips moving):
+  0.12.6 "no live face found ... a face that never moves ... 79 of 79 samples", setup failed; 0.12.7 setup passes, the
+  face live in 73 of 79 samples (the 6 others are a pause in speech). A frozen frame is still called still in 79 of 79.
+- Tests: `test_a_still_head_that_talks_is_a_person` (fails on 0.12.6), `test_a_face_that_never_moves_is_not_a_person`.
+
 # Release: 0.12.6 (a hard cut can be joined with a short crossfade; preview_framing says where no face was found)
 
 For humanitylabs-org/wizard-os#1244 (a bug fix, on for everyone). Trickster Short #4 kept the tag "right?" and the false
