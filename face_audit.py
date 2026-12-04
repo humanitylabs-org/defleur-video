@@ -53,6 +53,8 @@ MAX_SAMPLES = 240
 SCORE = 0.6
 MARGIN = 0.15          # fraction of the face box kept clear on every side
 ZOOMS = (1.0, 0.92, 0.85, 0.78)
+BAND_SLACK_PX = 24     # wizard-os#1343: a face box's margin may reach this far (output px) into the caption band ...
+BAND_SLACK_SHARE = 0.1  # ... in at most this share of a setup's sampled faces (at least one) without failing the setup
 FACE_TOP = 0.36        # preferred face-center height in the crop (fraction of crop height)
 STILL_IOU = 0.6        # same place: box overlap (intersection over union)
 STILL_WINDOW_S = 8.0   # sightings compared within this many seconds of each other
@@ -332,8 +334,55 @@ def frame_at_speaker(found: dict, ignored: dict, speaker_x, width: int) -> set:
     return placed
 
 
-def plan_crop(boxes, width, height, aspect, cap_frac):
-    """Fixed crop [x,y,w,h] containing every face box plus margin and above the caption band."""
+def band_slack_ok(depths, n) -> bool:
+    """wizard-os#1343: a few face boxes whose safety margin reaches a few px into the caption band don't make a setup
+    faceless: at most BAND_SLACK_SHARE of its n sampled faces, each at most BAND_SLACK_PX (output px) deep."""
+    over = [d for d in depths if d > 0]
+    return len(over) <= max(1, int(BAND_SLACK_SHARE * n)) and max(over, default=0.0) <= BAND_SLACK_PX
+
+
+def band_depths(boxes, crop, cap_frac, out_h=1920):
+    """Output px each face box (+ its own margin) reaches below the caption top of this crop (0 when clear)."""
+    band = crop[1] + crop[3] * cap_frac
+    return [max(0.0, (b[1] + b[3] * (1 + MARGIN) - band) * out_h / crop[3]) for b in boxes]
+
+
+def plan_crop(boxes, width, height, aspect, cap_frac, out_h=1920):
+    """Fixed crop [x,y,w,h] containing every face box plus margin and above the caption band.
+    wizard-os#1343: the first plan uses the median face's margin; when that crop leaves a larger face box's own margin
+    under the captions (trickster #3: 1 of 72 samples, 6 px, so the whole setup failed), the crop is planned again
+    with each box's own margin (what judge() checks), and failing that the crop that leaves the least under the
+    captions is accepted when only a few samples reach a few px in (band_slack_ok)."""
+    crop, zoom, ok = _plan_crop(boxes, width, height, aspect, cap_frac, False)
+    if not boxes or (ok and all(judge(b, crop, cap_frac) == (True, True) for b in boxes)):
+        return crop, zoom, ok
+    crop2, zoom2, ok2 = _plan_crop(boxes, width, height, aspect, cap_frac, True)
+    if ok2:
+        return crop2, zoom2, True
+    near = None
+    for z in ZOOMS:  # every face inside the crop; the crop as low as that allows, so the captions cover the least
+        ch = even(min(height, width / aspect) * z); cw = even(ch * aspect)
+        if cw > width or ch > height:
+            continue
+        x_lo = max(0, max(b[0] + b[2] * (1 + MARGIN) for b in boxes) - cw)
+        x_hi = min(width - cw, min(b[0] - MARGIN * b[2] for b in boxes))
+        y_hi = min(height - ch, min(b[1] - MARGIN * b[3] for b in boxes))
+        if x_lo > x_hi or y_hi < 0:
+            continue
+        cx = (min(b[0] for b in boxes) + max(b[0] + b[2] for b in boxes)) / 2
+        c = [int(round(min(max(cx - cw / 2, x_lo), x_hi))), int(y_hi), cw, ch]
+        if not all(judge(b, c, cap_frac)[0] for b in boxes):
+            continue
+        depths = band_depths(boxes, c, cap_frac, out_h)
+        key = (sum(1 for d in depths if d > 0), max(depths))
+        if near is None or key < near[0]:
+            near = (key, c, z, depths)
+    if near and band_slack_ok(near[3], len(boxes)):
+        return near[1], near[2], True
+    return crop, zoom, ok
+
+
+def _plan_crop(boxes, width, height, aspect, cap_frac, own_margin):
     full_h = min(height, width / aspect)
     if not boxes:
         ch = even(full_h); cw = even(ch * aspect)
@@ -344,13 +393,18 @@ def plan_crop(boxes, width, height, aspect, cap_frac):
     ux0, uy0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
     ux1, uy1 = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)
     cx, cy = (ux0 + ux1) / 2, (uy0 + uy1) / 2
+    if own_margin:  # each box with its own margin, as judge() checks it
+        l0, t0 = min(b[0] - MARGIN * b[2] for b in boxes), min(b[1] - MARGIN * b[3] for b in boxes)
+        r1, b1 = max(b[0] + b[2] * (1 + MARGIN) for b in boxes), max(b[1] + b[3] * (1 + MARGIN) for b in boxes)
+    else:
+        l0, t0, r1, b1 = ux0 - mx, uy0 - my, ux1 + mx, uy1 + my
     best = None
     for zoom in ZOOMS:
         ch = even(full_h * zoom); cw = even(ch * aspect)
         if cw > width or ch > height:
             continue
-        x_lo, x_hi = max(0, ux1 + mx - cw), min(width - cw, ux0 - mx)
-        y_lo, y_hi = max(0, uy1 + my - ch * cap_frac), min(height - ch, uy0 - my)
+        x_lo, x_hi = max(0, r1 - cw), min(width - cw, l0)
+        y_lo, y_hi = max(0, b1 - ch * cap_frac), min(height - ch, t0)
         x = min(max(cx - cw / 2, x_lo), x_hi) if x_lo <= x_hi else min(max(cx - cw / 2, 0), width - cw)
         y = min(max(cy - FACE_TOP * ch, y_lo), y_hi) if y_lo <= y_hi else min(max(cy - FACE_TOP * ch, 0), height - ch)
         crop = [int(round(x)), int(round(y)), cw, ch]
@@ -503,7 +557,7 @@ def main() -> None:
     for sid, units in enumerate(setups):
         members = sorted({seg_k(u) for u in units})
         boxes = [b for j in units for b in seg_boxes[j]]
-        crop, zoom, feasible = plan_crop(boxes, W, H, aspect, cap_frac)
+        crop, zoom, feasible = plan_crop(boxes, W, H, aspect, cap_frac, ch_out)
         rows, bad, edge, band, depth = [], 0, 0, 0, []
         scale = ch_out / crop[3]
         for k, f in samples:
@@ -546,7 +600,13 @@ def main() -> None:
             flags.append(f"a face that never moves (a bust, statue or picture) was ignored in {stills} of {len(rows)} samples")
         if edge:
             flags.append(f"{edge} of {detected} sampled face(s) within the {int(MARGIN * 100)}% safety margin of the crop edge")
-        if band:
+        # wizard-os#1343: a few px of a face box's margin under the captions in a handful of samples is accepted
+        slack = bool(band) and band_slack_ok(depth, detected)
+        if slack:
+            flags.append(f"{band} of {detected} sampled face box(es) reach at most {max(depth):.0f} px of their {int(MARGIN * 100)}% "
+                         f"margin into the caption band on the 1080x1920 output; accepted (up to "
+                         f"{max(1, int(BAND_SLACK_SHARE * detected))} samples, {BAND_SLACK_PX} px)")
+        elif band:
             med = sorted(depth)[len(depth) // 2]
             flags.append(f"{band} of {detected} sampled face box(es) (+{int(MARGIN * 100)}% margin) reach into the caption band; median "
                          f"{med:.0f} px, max {max(depth):.0f} px below the caption top on the 1080x1920 output (the chin/neck area "
@@ -555,11 +615,12 @@ def main() -> None:
             flags.append(f"face missed in {len(rows) - detected} of {len(rows)} samples")
         if zoom < 1.0:
             flags.append(f"crop zoomed to {zoom:.2f} of full height to keep the face above the captions")
-        passed = bool(detected) and not bad and feasible
+        passed = bool(detected) and not edge and (not band or slack) and feasible
         audit = {"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": rows, "detected": detected,
                  "still_faces_ignored": stills,
                  "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
+                 "caption_band_overlap_accepted": slack,
                  "pass": passed, "flags": flags, "margin_fraction": MARGIN, "caption_band_top_fraction": round(cap_frac, 4),
                  "scope": "Sampled-frame face containment of live faces; a face missed by the detector is not audited, and a "
                           "face that never moves between samples (a bust, statue or picture) is not a person."}
@@ -576,8 +637,8 @@ def main() -> None:
             s_ = 1 / scale
             x, y, w, h = crop
             cv2.rectangle(img, (int(x * s_), int(y * s_)), (int((x + w) * s_), int((y + h) * s_)), (0, 255, 0), 3)
-            band = int((y + h * cap_frac) * s_)
-            cv2.line(img, (int(x * s_), band), (int((x + w) * s_), band), (0, 220, 255), 2)
+            band_y = int((y + h * cap_frac) * s_)
+            cv2.line(img, (int(x * s_), band_y), (int((x + w) * s_), band_y), (0, 220, 255), 2)
             for fx, fy, fw, fh, _ in found[pick]:
                 cv2.rectangle(img, (int(fx * s_), int(fy * s_)), (int((fx + fw) * s_), int((fy + fh) * s_)), (0, 0, 255), 2)
             for fx, fy, fw, fh, _ in ignored.get(pick) or []:  # still faces (bust, statue): grey
@@ -619,7 +680,7 @@ def main() -> None:
                                   "face_spots": face_spots,
                                   "detected": detected, "still_faces_ignored": stills, "framed_at_speaker_x": placed, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
-                 "pass": passed, "flags": flags})
+                 "caption_band_overlap_accepted": slack, "pass": passed, "flags": flags})
         summary["pass"] = summary["pass"] and passed
         summary["flags"] += [f"setup-{sid}: {x}" for x in flags]
     ledger["ranges"].sort(key=lambda r: r["start"])

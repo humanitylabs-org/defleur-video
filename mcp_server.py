@@ -937,6 +937,10 @@ def do_preview_framing(run: dict) -> dict:
                         "still_spots": s.get("still_spots") or [], "framed_at_speaker_x": int(s.get("framed_at_speaker_x") or 0),
                         # wizard-os#1336: where the faces this setup framed sat ({x, w, seen}), one per camera angle
                         "face_spots": s.get("face_spots") or [],
+                        # wizard-os#1343: why a setup fails (a face at the crop edge or under the captions is not "no face")
+                        "near_crop_edge": int(s.get("near_crop_edge") or 0), "into_caption_band": int(s.get("into_caption_band") or 0),
+                        "caption_band_overlap_px": s.get("caption_band_overlap_px"),
+                        "caption_band_overlap_accepted": bool(s.get("caption_band_overlap_accepted")),
                         # wizard-os#1336: the source spans of a setup whose kept segment was split at a camera cut
                         **({"source_spans": s["source_spans"]} if s.get("source_spans") else {}),
                         "evidence_image": dl(f"{s['setup']}-crop.png")} for s in cs["setups"]],

@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.13.1")
+        self.assertEqual(caps["version"], "0.13.2")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2371,6 +2371,39 @@ print(json.dumps([a, b, done]))
         inside, clear = face_audit.judge(box, [0, 0, 1080, 1920], 1240 / 1920)
         self.assertTrue(inside)
         self.assertFalse(clear)
+
+    def test_a_face_leaning_a_few_px_into_the_caption_band_does_not_fail_its_setup(self):
+        """wizard-os#1343: trickster #3's x 1401 setup failed at zoom 0.92 because 1 of 72 face boxes (+ its own 15% margin)
+        reached 6 px into the caption band: the crop was planned with the median face's margin, the check used each
+        face's own. Clips then refused the Short as 'no face'."""
+        import face_audit
+        cap = 1220 / 1920
+        calm, lean = [1250.0, 238.0, 295.0, 415.0], [1245.0, 197.0, 305.0, 456.0]   # he leans in once: a taller box
+        boxes = [calm] * 71 + [lean]
+        old = face_audit._plan_crop(boxes, 1920, 1080, 1080 / 1920, cap, False)
+        self.assertTrue(old[2])
+        self.assertEqual(face_audit.judge(lean, old[0], cap), (True, False))   # what 0.13.1 did: the plan's crop fails it
+        crop, zoom, ok = face_audit.plan_crop(boxes, 1920, 1080, 1080 / 1920, cap)
+        self.assertTrue(ok)
+        depths = face_audit.band_depths(boxes, crop, cap)
+        self.assertTrue(all(face_audit.judge(b, crop, cap)[0] for b in boxes))
+        self.assertTrue(face_audit.band_slack_ok(depths, len(boxes)))
+        self.assertLessEqual(max(depths), face_audit.BAND_SLACK_PX)
+        # a setup that already cleared the band keeps exactly the crop it had
+        fine = [[1250.0, 200.0, 295.0, 415.0]] * 20
+        self.assertEqual(face_audit.plan_crop(fine, 1920, 1080, 1080 / 1920, cap),
+                         face_audit._plan_crop(fine, 1920, 1080, 1080 / 1920, cap, False))
+        # a face that sits low in every sample still fails: a few px in a handful of samples, never most of them
+        low = [[1250.0, 300.0, 295.0, 415.0]] * 40
+        self.assertFalse(face_audit.plan_crop(low, 1920, 1080, 1080 / 1920, cap)[2])
+        self.assertFalse(face_audit.band_slack_ok([5.0] * 8, 72))
+        self.assertFalse(face_audit.band_slack_ok([30.0], 72))
+        self.assertTrue(face_audit.band_slack_ok([6.0], 72))
+        src = Path(face_audit.__file__).read_text()
+        self.assertIn("passed = bool(detected) and not edge and (not band or slack) and feasible", src)
+        self.assertIn('band_y = int((y + h * cap_frac) * s_)', src)   # into_caption_band is the count, not a pixel line
+        mcp = Path(face_audit.__file__).with_name("mcp_server.py").read_text()
+        self.assertIn('"into_caption_band": int(s.get("into_caption_band") or 0)', mcp)
 
     def test_motion_check_passes_plans_without_caption_suppression(self):
         """Owner's real-file motion run: six beats, captions shown throughout (no caption_suppress) -> the delivery gate failed
