@@ -352,9 +352,13 @@ def _edge_cuts(value, duration):
 
 def _framing(value, segments):
     _obj(value, set(), {"targets", "new_setup_at", "speaker_x"})
-    if "speaker_x" in value and (isinstance(value["speaker_x"], bool) or not isinstance(value["speaker_x"], (int, float))
-                                 or not 0 <= value["speaker_x"] <= 20000):
-        raise Rejected("framing.speaker_x must be the speaker's place in source pixels (0..20000)")
+    if "speaker_x" in value:
+        # wizard-os#1275: one known place; wizard-os#1336: or a list of them, one per camera angle (1..8)
+        xs = value["speaker_x"] if isinstance(value["speaker_x"], list) else [value["speaker_x"]]
+        if (not 1 <= len(xs) <= 8 or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 <= x <= 20000
+                                         for x in xs)):
+            raise Rejected("framing.speaker_x must be the speaker's place in source pixels (0..20000), or a list of 1..8 "
+                           "such places (one per camera angle)")
     targets = value.get("targets", {})
     if not isinstance(targets, dict) or len(targets) > 400:
         raise Rejected("framing.targets must map kept-segment index -> largest|left|right|center")

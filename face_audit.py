@@ -29,6 +29,12 @@ STILL_NOISE_K times the frame's own noise (the median cell change over the whole
 each sample frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the motion check
 called still, and sets every other face aside, so a bust elsewhere in the frame is never framed, even one whose camera
 noise made it look live; a sample with nobody at that place frames nobody. The audit says so (framed_at_speaker_x).
+speaker_x may also be a LIST of known places, one per camera angle (wizard-os#1336: the TSR cross-cut, James at x 598 on
+his angle and Novaire at x 1400 on his, the bust at the left of Novaire's angle): each sample frames the face at
+whichever known place has one (a live face first, then the nearest), a face at no known place is set aside, and where
+two samples of one kept segment frame different places the camera cut between them is found to the frame (the largest
+whole-picture change) and the segment is split there, each part with its own fixed crop. One place's crop is never used
+on the other angle. Without speaker_x nothing changes.
 
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
@@ -57,6 +63,12 @@ STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as th
 STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
 STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
 SPEAKER_X_NEAR = 0.12   # framing speaker_x: a face this close (share of the source width) is the speaker
+SPEAKER_PLACES_MAX = 8  # framing speaker_x as a list: at most this many known places (one per camera angle)
+SPEAKER_PLACE_NEAR = 0.08  # ... and a face this close to one of them (share of the width) sits there: a seated speaker's
+                           # face centre moves ~50 px at 1080p; a picture on the wall a camera away must not count
+CUT_WIDTH = 160         # wizard-os#1336: frames between two samples are compared this small to find a camera cut
+CUT_MIN_DIFF = 6.0      # ... a cut changes the whole picture at least this much (mean grey level, 0-255)
+CUT_K = 3.0             # ... and this many times the next-largest change between the two samples (a real cut, not motion)
 NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
 
@@ -213,6 +225,82 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
     return out
 
 
+def speaker_places(speaker_x) -> list[float]:
+    """framing speaker_x as a list of known places: one number (wizard-os#1275) or a list of them (wizard-os#1336)."""
+    if speaker_x is None:
+        return []
+    if isinstance(speaker_x, (list, tuple)):
+        return [float(v) for v in speaker_x][:SPEAKER_PLACES_MAX]
+    return [float(speaker_x)]
+
+
+def frame_at_places(found: dict, ignored: dict, places, width: int) -> dict:
+    """wizard-os#1336: framing speaker_x as several known places, one per camera angle. In each sample the face framed
+    is one sitting at a known place (within SPEAKER_PLACE_NEAR of the width): a live face first, then the one nearest its
+    place, live or still (a calm speaker the motion check took for a picture). Every other face, the bust or a picture
+    at no known place, is set aside with the still ones. A sample with nobody at any known place frames nobody.
+    found/ignored: frame -> rows, changed in place. Returns {frame: index of the place that framed it} for every sample
+    that has a face at a known place (so the caller can tell the camera angles apart)."""
+    xs = speaker_places(places)
+    at = {}
+    if not xs:
+        return at
+    def near(r):
+        c = r[0] + r[2] / 2
+        i = min(range(len(xs)), key=lambda i: abs(c - xs[i]))
+        return i, abs(c - xs[i])
+    for f in found:
+        live, still = found[f], ignored.get(f) or []
+        cand = [(r, *near(r)) for r in live + still]
+        cand = [c for c in cand if c[2] <= SPEAKER_PLACE_NEAR * width]
+        if not cand:
+            if live:
+                found[f], ignored[f] = [], still + live
+            continue
+        pick, place, _ = min(cand, key=lambda c: (not any(c[0] is r for r in live), c[2]))
+        at[f] = place
+        found[f] = [pick]
+        ignored[f] = [r for r in live + still if r is not pick]
+    return at
+
+
+def picture_cuts(source: Path, pairs: list, width: int, height: int) -> dict:
+    """wizard-os#1336: {(a, b): first source frame of the camera cut between sampled frames a < b, or None}. Every frame
+    from a to b is compared with the one before it (grey, CUT_WIDTH wide; all pairs in one decode): a cut is one change
+    of the whole picture of at least CUT_MIN_DIFF that is CUT_K times larger than any other change in the run (a person
+    moving or camera noise changes far less)."""
+    import numpy as np
+    wanted = sorted({f for a, b in pairs for f in range(a, b + 1)})
+    greys = {}
+    if wanted:
+        for index, img in decode_frames(source, wanted, width, height, CUT_WIDTH):
+            greys[index] = img.astype(np.float32).mean(axis=2)
+    out = {}
+    for a, b in pairs:
+        frames = list(range(a, b + 1))
+        if len(frames) < 2 or any(f not in greys for f in frames):
+            out[(a, b)] = None
+            continue
+        diffs = [float(abs(greys[y] - greys[x]).mean()) for x, y in zip(frames, frames[1:])]
+        i = max(range(len(diffs)), key=lambda i: diffs[i])
+        rest = diffs[:i] + diffs[i + 1:]
+        second = max(rest) if rest else 0.0
+        out[(a, b)] = frames[i + 1] if diffs[i] >= CUT_MIN_DIFF and diffs[i] >= CUT_K * second else None
+    return out
+
+
+def output_time(edit: dict, seg: dict, frame: int, fps) -> float:
+    """Output seconds where source frame `frame` (inside kept segment `seg`) is first shown, from the edit map's
+    per-output-frame source indices when it has them (frame exact), else linearly."""
+    idx = edit.get("source_frame_indices")
+    if idx:
+        o0, o1 = int(round(seg["output_start"] * fps)), int(round(seg["output_end"] * fps))
+        for o in range(max(0, o0), min(len(idx), o1)):
+            if idx[o] >= frame:
+                return o / float(fps)
+    return seg["output_start"] + frame / float(fps) - seg["start_s"]
+
+
 def frame_at_speaker(found: dict, ignored: dict, speaker_x, width: int) -> set:
     """wizard-os#1275: framing speaker_x, where the caller knows the speaker sits (an earlier render of this footage).
     In each sample, the face nearest speaker_x (within SPEAKER_X_NEAR of the width), live or still, is the one framed,
@@ -297,6 +385,8 @@ def main() -> None:
     targets = {int(k): v for k, v in (framing.get("targets") or {}).items()}
     breaks = set(int(k) for k in framing.get("new_setup_at") or [])
     speaker_x = framing.get("speaker_x")
+    places = speaker_places(speaker_x)
+    several = len(places) > 1  # wizard-os#1336: one known place per camera angle
     import cv2
     cw_out, ch_out = (int(v) for v in a.canvas.split("x"))
     aspect, cap_frac = cw_out / ch_out, a.caption_top / ch_out
@@ -334,7 +424,41 @@ def main() -> None:
     still = still_faces(found, greys, {f: f / float(fps) for f in found}, W)
     ignored = {f: [r for i, r in enumerate(found[f]) if (f, i) in still] for f in found}
     found = {f: [r for i, r in enumerate(found[f]) if (f, i) not in still] for f in found}
-    at_speaker = frame_at_speaker(found, ignored, speaker_x, W)
+    if several:
+        place_of = frame_at_places(found, ignored, places, W)
+        at_speaker = set(place_of)
+    else:
+        place_of = {}
+        at_speaker = frame_at_speaker(found, ignored, None if speaker_x is None else places[0], W)
+    # wizard-os#1336: kept segments split at each camera cut between two samples framed at different known places.
+    # A part is (kept segment, source start, source end, output start, output end); without cuts, one part per segment.
+    parts = []
+    cuts_found = []
+    seqs = {k: [f for kk, f in samples if kk == k and f in place_of] for k in range(len(segments))}
+    found_cuts = picture_cuts(a.source, [(fa, fb) for seq in seqs.values() for fa, fb in zip(seq, seq[1:])
+                                         if place_of[fa] != place_of[fb]], W, H) if several else {}
+    for k, s in enumerate(segments):
+        lo = (s["start_s"], s["output_start"])
+        seq = seqs[k]
+        for fa, fb in zip(seq, seq[1:]):
+            if place_of[fa] == place_of[fb]:
+                continue
+            c = found_cuts.get((fa, fb))
+            if c is None:
+                continue
+            t_src, t_out = c / float(fps), output_time(edit, s, c, fps)
+            if t_src - lo[0] < 0.04 or s["end_s"] - t_src < 0.04 or t_out <= lo[1]:
+                continue
+            parts.append((k, lo[0], t_src, lo[1], t_out))
+            cuts_found.append({"segment": k, "source_s": round(t_src, 3), "output_s": round(t_out, 3),
+                               "from_x": round(places[place_of[fa]], 1), "to_x": round(places[place_of[fb]], 1)})
+            lo = (t_src, t_out)
+        parts.append((k, lo[0], s["end_s"], lo[1], s["output_end"]))
+    part_of = {}
+    for k, f in samples:
+        t = f / float(fps)
+        part_of[(k, f)] = next((u for u, p in enumerate(parts) if p[0] == k and p[1] - 1e-6 <= t < p[2]),
+                               max(u for u, p in enumerate(parts) if p[0] == k))
     def choose(k, faces):
         """The face this segment frames: the largest (default), or the operator's per-segment speaker choice."""
         mode = targets.get(k, "largest")
@@ -349,31 +473,41 @@ def main() -> None:
             chosen = choose(k, found[f])
             found[(k, f)] = [chosen] + [r for r in found[f] if r is not chosen]
     face = lambda k, f: found.get((k, f), found[f])
-    seg_boxes = {k: [face(kk, f)[0][:4] for kk, f in samples if kk == k and found[f]] for k in range(len(segments))}
-    # Greedy setups: consecutive kept segments share one fixed crop while their faces still fit it.
+    seg_boxes = {u: [face(kk, f)[0][:4] for kk, f in samples if part_of[(kk, f)] == u and found[f]] for u in range(len(parts))}
+    seg_k = lambda u: parts[u][0]
+    # Greedy setups: consecutive kept segments (parts of one, split at a camera cut) share one fixed crop while their
+    # faces still fit it.
     setups, current = [], []
-    for k in range(len(segments)):
-        trial = current + [k]
+    for u in range(len(parts)):
+        k = seg_k(u)
+        trial = current + [u]
         boxes = [b for j in trial for b in seg_boxes[j]]
-        forced = k in breaks or (current and targets.get(k, "largest") != targets.get(current[-1], "largest"))
+        first = u == 0 or seg_k(u - 1) != k
+        forced = (first and k in breaks) or (current and targets.get(k, "largest") != targets.get(seg_k(current[-1]), "largest"))
         # wizard-os#1128: a kept segment with no live face at all (only a bust, or nobody) is its own setup, so it fails
         # the audit instead of riding on its neighbour's crop.
-        forced = forced or (current and bool(seg_boxes[k]) != bool(seg_boxes[current[-1]]))
+        forced = forced or (current and bool(seg_boxes[u]) != bool(seg_boxes[current[-1]]))
+        # wizard-os#1336: a camera cut to another known place starts a new setup
+        forced = forced or (not first and current and current[-1] == u - 1)
         if current and (forced or not plan_crop(boxes, W, H, aspect, cap_frac)[2] and plan_crop([b for j in current for b in seg_boxes[j]], W, H, aspect, cap_frac)[2]):
-            setups.append(current); current = [k]
+            setups.append(current); current = [u]
         else:
             current = trial
     setups.append(current)
     ledger = {"source_mode": "cfr", "canvas": [cw_out, ch_out], "source_size": [W, H], "ranges": [], "fullscreen_exceptions": [],
               "detector": "OpenCV FaceDetectorYN (YuNet 2023mar, opencv_zoo, MIT)", "policy": "fixed crop per setup; no detector-driven motion"}
     summary = {"setups": [], "samples": len(samples), "pass": True, "flags": [], "live_faces_only": True}
-    for sid, members in enumerate(setups):
-        boxes = [b for j in members for b in seg_boxes[j]]
+    if several:
+        summary["speaker_places"] = [round(x, 1) for x in places]
+        summary["camera_cuts"] = cuts_found
+    for sid, units in enumerate(setups):
+        members = sorted({seg_k(u) for u in units})
+        boxes = [b for j in units for b in seg_boxes[j]]
         crop, zoom, feasible = plan_crop(boxes, W, H, aspect, cap_frac)
         rows, bad, edge, band, depth = [], 0, 0, 0, []
         scale = ch_out / crop[3]
         for k, f in samples:
-            if k not in members:
+            if part_of[(k, f)] not in units:
                 continue
             faces = face(k, f)
             row = {"segment": k, "target": targets.get(k, "largest"), "source_frame": f, "source_s": round(f / float(fps), 3), "faces": len(faces)}
@@ -397,8 +531,13 @@ def main() -> None:
         stills = sum(1 for r in rows if r.get("still_faces_ignored"))
         placed = sum(1 for r in rows if r.get("framed_at_speaker_x"))
         flags = []
-        if placed:
-            flags.append(f"{placed} of {len(rows)} samples framed the face at the known speaker place (x {float(speaker_x):.0f}) "
+        if placed and several:
+            used = sorted({round(places[place_of[r["source_frame"]]]) for r in rows if r["source_frame"] in place_of})
+            flags.append(f"{placed} of {len(rows)} samples framed the face at a known speaker place (x "
+                         f"{', '.join(str(x) for x in used)} of {', '.join(str(round(x)) for x in places)}); faces at no known "
+                         f"place (a bust, a picture) were set aside")
+        elif placed:
+            flags.append(f"{placed} of {len(rows)} samples framed the face at the known speaker place (x {float(places[0]):.0f}) "
                          f"instead of what the motion check alone would have framed (a still picture, or nothing)")
         if not detected:
             flags.append(f"no live face found: centered crop (a face that never moves, like a bust or statue, was seen in "
@@ -425,13 +564,13 @@ def main() -> None:
                  "scope": "Sampled-frame face containment of live faces; a face missed by the detector is not audited, and a "
                           "face that never moves between samples (a bust, statue or picture) is not a person."}
         (a.out / f"face-audit-setup-{sid}.json").write_text(json.dumps(audit, indent=2))
-        for k in members:
-            s = segments[k]
-            ledger["ranges"].append({"start": s["output_start"], "end": s["output_end"], "setup": f"setup-{sid}", "crop": crop,
-                                     "source_start_s": s["start_s"], "source_end_s": s["end_s"], "face_audit": f"face-audit-setup-{sid}.json",
+        for u in units:
+            k, s0, s1, o0, o1 = parts[u]
+            ledger["ranges"].append({"start": o0, "end": o1, "setup": f"setup-{sid}", "crop": crop,
+                                     "source_start_s": s0, "source_end_s": s1, "face_audit": f"face-audit-setup-{sid}.json",
                                      "target": targets.get(k, "largest")})
         # Evidence image: a representative sampled frame with crop (green), faces (red) and caption band (yellow).
-        pick = next((f for k, f in samples if k in members and f in thumbs), None)
+        pick = next((f for k, f in samples if part_of[(k, f)] in units and f in thumbs), None)
         if pick is not None:
             img = thumbs[pick].copy()
             s_ = 1 / scale
@@ -460,8 +599,24 @@ def main() -> None:
                     near["xs"].append(cx); near["ws"].append(w0)
         still_spots = sorted(({"x": round(sorted(c["xs"])[len(c["xs"]) // 2], 1), "w": round(sorted(c["ws"])[len(c["ws"]) // 2], 1),
                                "seen": len(c["xs"])} for c in spots), key=lambda c: -c["seen"])[:6]
-        summary["setups"].append({"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": len(rows),
+        # wizard-os#1336: where the faces this setup framed sat (one spot per place: a setup over a camera cut has two),
+        # so the caller can learn each camera angle's speaker place from the footage itself
+        framed = []
+        for r in rows:
+            if r.get("box"):
+                cx, w0 = r["box"][0] + r["box"][2] / 2, r["box"][2]
+                near = next((c for c in framed if abs(c["xs"][0] - cx) <= SPEAKER_X_NEAR * W), None)
+                if near is None:
+                    framed.append({"xs": [cx], "ws": [w0]})
+                else:
+                    near["xs"].append(cx); near["ws"].append(w0)
+        face_spots = sorted(({"x": round(sorted(c["xs"])[len(c["xs"]) // 2], 1), "w": round(sorted(c["ws"])[len(c["ws"]) // 2], 1),
+                              "seen": len(c["xs"])} for c in framed), key=lambda c: -c["seen"])[:6]
+        split = [[round(parts[u][1], 3), round(parts[u][2], 3)] for u in units] if len(parts) > len(segments) else None
+        summary["setups"].append({"setup": f"setup-{sid}", "segments": members, **({"source_spans": split} if split else {}),
+                                  "crop": crop, "zoom": zoom, "samples": len(rows),
                                   "missed_s": missed, "sample_step_s": round(step, 3), "still_spots": still_spots,
+                                  "face_spots": face_spots,
                                   "detected": detected, "still_faces_ignored": stills, "framed_at_speaker_x": placed, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags})
