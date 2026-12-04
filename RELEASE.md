@@ -1,3 +1,26 @@
+# Release: 0.13.0 (a Short can end with "Full discussion ↓" pointing at its full clip)
+
+For humanitylabs-org/wizard-os#1266 (a feature; Clips asks for it only while its switch `end-prompt` is on). A Short
+that links its parent clip on YouTube shows a related-video pill under the player; James wants the Short's last seconds
+to point at it. It was drawn once by hand with an ffmpeg overlay, because no render option or style slot could.
+
+- **render_final options.end_prompt** (`true`, or `{"text": "<1-32 characters>"}`; default text "Full discussion"):
+  one opaque dark pill with the text and a drawn down arrow, in the style's caption font, on the picture for the last
+  2.5 s (`end_prompt.start_frame`: frame-exact, never the first frame). Hard on and hard off: no fade on picture or
+  audio, so the last frame is as bright as the ones before it (the loop rule, wizard-os#1168).
+- **Placement** (`end_prompt.place`): centred, at the lowest spot that keeps 24 px clear of the caption band
+  (`safe_rect`), every text layer's ink box (titles, footer) and YouTube's bottom 22% (title, channel, related-video
+  pill). House style: y 1091-1194 above the captions; a Window Noir-shaped pack: just above its caption band.
+- **Every style.** Crop renders (house plain and motion, crop packs): `end_prompt.py stamp` draws it on the picture
+  frames (losslessly) before James' encode.py burns the captions on top. Window packs: `style_render.py` draws it.
+  `end-prompt.json` + `end-prompt.png` record what was drawn where.
+- **Checks.** The picture checks (final_render.py, motion_frames.py, style_render.py) leave its box out, and
+  `end_prompt.verify` decodes final.mp4: the pill must match on its first, middle and last frame (>= 90% of its pixels)
+  and must not be on frame 0 or the frame before it starts (< 85%). The result shows it as `end_prompt` and the check
+  `end_prompt_shown`; a failure fails the render's checks.
+- Without the option nothing changes: no file, no check, no key in the result.
+- Tests: `test_end_prompt_on_the_last_frames_in_window_and_house_renders`.
+
 # Release: 0.12.10 (framing can name where the speaker sits: he is framed there, a bust never)
 
 For humanitylabs-org/wizard-os#1275 (a bug fix, on for everyone). After 0.12.7 the trickster restyles #2 and #3 still

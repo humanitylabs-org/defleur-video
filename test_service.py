@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.10")
+        self.assertEqual(caps["version"], "0.13.0")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2715,6 +2715,70 @@ print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.
             client.stage_bundle(job["id"], self.root / name)
             self.assert_loops_without_fades(self.root / name / "final.mp4")
 
+    def test_end_prompt_on_the_last_frames_in_window_and_house_renders(self):
+        """wizard-os#1266: render_final options.end_prompt draws "Full discussion" + a down arrow over the last 2.5 s,
+        hard on and off, clear of the captions, the text layers and YouTube's bottom 22%; not on the first frame."""
+        import end_prompt
+        import styles
+        from client import Client
+        self.assertIsNone(end_prompt.parse(None))
+        self.assertIsNone(end_prompt.parse(False))
+        self.assertEqual(end_prompt.parse(True), {"text": "Full discussion"})
+        self.assertEqual(end_prompt.parse({"text": " Whole  talk "}), {"text": "Whole talk"})
+        for bad in ({"text": ""}, {"text": "x" * 33}, {"colour": "red"}, "yes", 1):
+            with self.assertRaises(ValueError):
+                end_prompt.parse(bad)
+        self.assertEqual(end_prompt.start_frame(120, "24/1"), 60)
+        self.assertEqual(end_prompt.start_frame(30, "30000/1001"), 1)   # shorter than 2.5 s: never the first frame
+        source = self.root / "source-1266.mp4"
+        subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "5",
+                        "-c:v", "libx264", "-threads", "1", "-c:a", "aac", "-movflags", "+faststart", str(source)], check=True, timeout=30)
+        client = Client(f"http://127.0.0.1:{self.server.server_port}", self.token)
+        words = [{"word": f" w{k}", "start": 0.1 + 0.5 * k, "end": 0.45 + 0.5 * k, "probability": .9} for k in range(9)]
+        url, _ = self.fake_transcriber(words)
+        pid = client.upload(source)["id"]
+        src = self.stage(pid, "source-audio", {})
+        asm = self.stage(pid, "pcm-assemble", {"audio_job": src["id"], "segments": [{"start_s": 0, "end_s": 5, "reason": "whole take"}]})
+        with patch.dict(os.environ, {"TRANSCRIBER_URL": url}):
+            easr = self.stage(pid, "asr", {"audio_job": asm["id"], "language": "en"})
+        crop = self.stage(pid, "face-crop", {"assemble_job": asm["id"]})
+        base = {"assemble_job": asm["id"], "crop_job": crop["id"], "edited_asr_job": easr["id"]}
+        for bad in (True, {"text": ""}, {"text": "ok", "size": 3}):
+            self.assertEqual(self.request("POST", f"/v1/projects/{pid}/stages/final-render",
+                                          json.dumps({**base, "end_prompt": bad}))[0], 422, bad)
+        spec = styles.validate_spec(json.loads(self.style_pack(inserts={"box": [0, 650, 1080, 680], "fade_in_s": 0.2,
+                                                                         "fade_out_s": 0.2})["files"]["style.json"]))
+        style = {"id": "test-window", "version": "1", "sha256": "a" * 64, "spec": spec, "joins": [],
+                 "slots": {"title": "Who You Really Fell For", "tagline": "Hint: not them."}}
+        prompt = {"text": "Full discussion"}
+        window = self.stage(pid, "final-render", {**base, "style": style, "end_prompt": prompt})
+        house = self.stage(pid, "final-render", {**base, "end_prompt": prompt})
+        plain = self.stage(pid, "final-render", base)
+        self.assertNotIn("end_prompt", plain["result"]["summary"])          # not asked: nothing drawn, nothing reported
+        self.assertNotIn("end_prompt_shown", plain["result"]["summary"]["checks"])
+        for job, name, avoid in ((window, "w1266", "layout"), (house, "h1266", "house")):
+            with self.subTest(render=name):
+                rs = job["result"]["summary"]
+                self.assertTrue(all(v is True for k, v in rs["checks"].items() if k != "min_source_region_correlation"), rs["checks"])
+                ep = rs["end_prompt"]
+                self.assertTrue(ep["pass"] and ep["shown_to_the_end"] and ep["absent_before"], ep)
+                self.assertEqual((ep["start_frame"], ep["last_frame"]), (60, 119))   # 5 s at 24 fps: the last 2.5 s
+                self.assertIn("0", ep["match_off"])                                  # the first frame was checked: clean
+                x, y, w, h = ep["box"]
+                self.assertLessEqual(y + h, round(1920 * 0.78))                       # above YouTube's bottom UI
+                client.stage_bundle(job["id"], self.root / name)
+                folder = self.root / name
+                cap = json.loads((folder / "caption-style.json").read_text())["safe_rect"]
+                boxes = [cap]
+                if avoid == "layout":
+                    ledger = json.loads((folder / "layout-ledger.json").read_text())
+                    boxes += [v["ink_box"] for v in ledger["text_layers"].values() if v.get("ink_box")]
+                    self.assertEqual(ledger["end_prompt"]["box"], ep["box"])
+                for b in boxes:
+                    self.assertTrue(y + h <= b[1] or y >= b[3] or x + w <= b[0] or x >= b[2], (ep["box"], b))
+                self.assert_loops_without_fades(folder / "final.mp4")
+
 
 class LiveFacesAndCaptionWordsTests(unittest.TestCase):
     """wizard-os#1128: trickster #4 ended on a marble bust (the face audit counted the statue as a face, 19/19 samples),
@@ -2914,7 +2978,7 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found),
         import inspect
         import workflow
         server = (Path(__file__).resolve().parent / "mcp_server.py").read_text()  # needs the venv's mcp to import
-        self.assertIn('"caption_words"}', server)
+        self.assertRegex(server, r'"caption_words",\s*"end_prompt"\}')   # render_final's option set (end_prompt: wizard-os#1266)
         self.assertIn('body["caption_words"] = run["params"]["caption_words"]', server)
         self.assertIn("_referenced(ctx, value, words, mapped)", inspect.getsource(workflow._final_render))
         # the motion render burns the full capture's own timeline: it must carry the same caption words

@@ -30,6 +30,7 @@ from editing import (FILLERS, HANDLE_S, PAUSE_S, REPORT_FILLERS, align_words, ca
                      recheck_result, recheck_windows, removed_by_cut, splice_windows, splice_still_heard, splice_kept_missing,
                      parse_caption_spellings, parse_vocabulary, parse_caption_words)
 import styles  # noqa: E402  (style packs, wizard-os#1012)
+import end_prompt  # noqa: E402  (render_final end prompt, wizard-os#1266)
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -999,6 +1000,8 @@ def do_render_final(run: dict) -> dict:
         body["caption_spellings"] = run["params"]["caption_spellings"]
     if run["params"].get("caption_words"):
         body["caption_words"] = run["params"]["caption_words"]
+    if run["params"].get("end_prompt"):
+        body["end_prompt"] = run["params"]["end_prompt"]
     render = stage(run, "final-render", body, wait_s=14500)
     lang = run["params"]["language"]
     fasr = stage(run, "asr", {"audio_job": render["id"], "language": lang, **vocab(run["params"])})
@@ -1097,6 +1100,8 @@ def do_render_final(run: dict) -> dict:
         "beats_delivered": beats_delivered,
         "inserts_delivered": inserts_delivered,
         **({"style": {k: rs["style"].get(k) for k in ("id", "version", "sha256", "layout", "slots", "joins", "loudness")}} if rs.get("style") else {}),
+        **({"end_prompt": {k: rs["end_prompt"].get(k) for k in ("text", "box", "start_s", "seconds", "pass", "shown_to_the_end",
+                                                                  "absent_before")}} if rs.get("end_prompt") else {}),
         "next": ("Tell the owner in plain words: resolution, duration, the motion beats and inserts delivered (beats_delivered: time "
                  "and what each shows; say so plainly if this render is plain and why), caption count, how the speaker is framed (if a "
                  "crop flag appears, look at several frames across the video before judging it), delivery gate pass/fail with the "
@@ -1515,15 +1520,25 @@ def capture_motion(project_id: str, mode: str, ctx: Context, framing: dict | Non
     "fixes misheard names in the burned captions, as in apply_cuts, and replaces apply_cuts' list."
     " {'caption_words': [{word, start_s, end_s}]} (optional, source seconds of this project's file): your own transcript of "
     "the speech; where the edited-audio recogniser misheard a short run, the burned captions show these words instead "
-    "(timing stays the edited audio's)."))
+    "(timing stays the edited audio's)."
+    " {'end_prompt': true} (optional; or {'text': '<1-32 characters>'}): a Short that links its full clip on YouTube ends "
+    "with a 'Full discussion' pill and a down arrow pointing at YouTube's related-video link, on for the last 2.5 s (hard on "
+    "and off, no fade), placed clear of the captions, the style's text layers and YouTube's bottom 22%; every style. Use it "
+    "when the owner wants it for this Short."))
 def render_final(project_id: str, ctx: Context, options: dict | None = None) -> dict:
     def go():
         if not ID.fullmatch(project_id or ""):
             raise ToolError("project_id must be the 32-hex project id")
         opts = options or {}
-        if not isinstance(opts, dict) or set(opts) - {"motion", "framing", "plain_reason", "caption_spellings", "slots", "caption_words"}:
+        if not isinstance(opts, dict) or set(opts) - {"motion", "framing", "plain_reason", "caption_spellings", "slots", "caption_words",
+                                                      "end_prompt"}:
             raise ToolError("options may contain only 'motion' (bool), 'framing' (object), 'plain_reason' (text), 'slots' (style "
-                            "text), 'caption_words' (reference transcript) and 'caption_spellings' (object)")
+                            "text), 'caption_words' (reference transcript), 'caption_spellings' (object) and 'end_prompt' "
+                            "(true or {'text': ...})")
+        try:
+            prompt = end_prompt.parse(opts.get("end_prompt"))
+        except ValueError as e:
+            raise ToolError(str(e)) from None
         try:
             caption_words = parse_caption_words(opts.get("caption_words"))
         except ValueError as e:
@@ -1563,6 +1578,8 @@ def render_final(project_id: str, ctx: Context, options: dict | None = None) -> 
             extra["caption_words"] = caption_words
         if cut["params"]["edit"].get("vocabulary"):
             extra["vocabulary"] = cut["params"]["edit"]["vocabulary"]
+        if prompt:
+            extra["end_prompt"] = prompt
         with LOCK:
             if runs_for(project_id, state="running"):
                 raise ToolError("a run is already in progress for this project; call get_status(project_id)")

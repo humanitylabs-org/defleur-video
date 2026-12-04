@@ -224,12 +224,16 @@ def check(a) -> None:
     band = lambda img: img[top:bottom, left:right]
     mad = lambda x, y: round(float(np.mean(np.abs(x - y))), 2)
     chg = lambda x, y: round(float(np.mean(np.abs(x - y).max(axis=-1) > 40)), 5)  # fraction of clearly changed pixels
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import end_prompt  # wizard-os#1266: the prompt is on the captured frames; motion checks look past its box
+    ep, ep_img = end_prompt.load(root)
     rows = []
     for i, f in enumerate(order):
         fin = np.frombuffer(raw[i * W * H * 3:(i + 1) * W * H * 3], np.uint8).reshape(H, W, 3).astype(np.int16)
-        cap = load(a.picture_dir / f"{f:06d}.jpg")
         b = ids["base_frames"][f]
         base = load(a.base_dir / f"{b:06d}.jpg")
+        cap = end_prompt.mask(load(a.picture_dir / f"{f:06d}.jpg"), base, ep, f)
+        fin = end_prompt.mask(fin, base, ep, f)
         t = tf(f)
         row = {"frame": f, "t": round(t, 3), "window": sample[f], "base_frame": b, "cue_on": cue(f),
                "in_beat": inside(t, beats), "in_insert": inside(t, inserts), "suppressed": inside(t, sup), "words_spoken": spoken(f),
@@ -260,6 +264,7 @@ def check(a) -> None:
     suppressed_ok = suppression_ok(sup, sup_rows)
     encode_ok = max(r["final_vs_capture_outside_band"] for r in rows) < 6.0
     cues = len(style_chunks(timeline["words"], style))
+    ep_check = end_prompt.verify(a.final, ep, ep_img) if ep else None
     result = {"frames": frames, "samples": rows, "caption_cues": cues, "cue_on_frames": sum(1 for f in range(frames) if cue(f)),
               "live_max_capture_vs_base": live_max, "live_threshold": a.live_threshold, "motion_threshold": a.motion_threshold,
               "no_motion_outside_planned_windows": live_max < a.live_threshold, "crop_matches_ledger": live_max < a.live_threshold,
@@ -270,7 +275,9 @@ def check(a) -> None:
                                                 "suppressed_max": max((r["caption_band_changed_fraction"] for r in sup_rows), default=None),
                                                 "suppressed_cue_on": sum(1 for r in sup_rows if r["cue_on"])},
               "encode_matches_capture": encode_ok,
-              "pass": live_max < a.live_threshold and all(beats_ok.values()) and all(ins_ok.values()) and captions_ok and suppressed_ok and encode_ok,
+              **({"end_prompt": ep_check} if ep_check else {}),
+              "pass": (live_max < a.live_threshold and all(beats_ok.values()) and all(ins_ok.values()) and captions_ok and suppressed_ok
+                       and encode_ok and (ep_check is None or ep_check["pass"])),
               "method": ("Sampled frames: capture.cjs output vs the plain live base frame it fed to #live (outside the caption band, "
                          "mean absolute RGB difference): live windows must match, each beat must change pixels, each insert must differ "
                          "from the live frame it replaced. Exact final.mp4 decoded by FFmpeg vs the capture: caption band changes exactly "

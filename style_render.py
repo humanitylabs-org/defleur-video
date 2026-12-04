@@ -477,6 +477,12 @@ def load_input(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def _end_prompt():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import end_prompt
+    return end_prompt
+
+
 def render(a) -> None:
     root = a.project
     si = load_input(a.style_input)
@@ -494,6 +500,11 @@ def render(a) -> None:
     joins = [round(float(t) * float(fps)) for t in si.get("joins") or []]
     lay = Layout(spec, plan, Path(si["assets"]) if si.get("assets") else None, slots, joins, (W, H), fps)
     caps = Captions(timeline["words"], style, a.caption_dir)
+    ep = ep_img = None
+    if si.get("end_prompt"):  # wizard-os#1266: clear of the caption band and every text layer
+        end_prompt = _end_prompt()
+        avoid = [style["safe_rect"]] + [v["ink_box"] for v in lay.layer_boxes.values() if v.get("ink_box")]
+        ep, ep_img = end_prompt.plan(root, frames, edit["fps"], style["font_path"], si["end_prompt"]["text"], avoid)
     finish = spec.get("finish") or {}
     audio_info = finish_audio(root / "edited.wav", root / "finished.wav", duration, finish)
     final = root / "final.mp4"
@@ -524,6 +535,8 @@ def render(a) -> None:
                 t = f / float(fps)
                 vf = fade_factor(t, 0.0, duration, fi, fo)
                 img, cue, hit = lay.compose(np.frombuffer(cur, np.uint8).reshape(H, W, 3), wanted, t, caps, vf)
+                if ep:
+                    _end_prompt().apply(img, ep, ep_img, f)
                 raw = img.tobytes()
                 encoder.stdin.write(raw)
                 cue_frames.append(cue)
@@ -555,7 +568,8 @@ def render(a) -> None:
               "inserts": [{k: r[k] for k in ("start", "end", "asset", "picture_box")} for r in lay.inserts],
               "insert_frames": len(insert_frames), "text_layers": lay.layer_boxes, "slots": slots,
               "caption_band": style["safe_rect"], "caption_anchor": style.get("anchor", "center"),
-              "cue_on_frames": sum(cue_frames), "finish": {**finish, "applied": loop_edges(finish), "audio": audio_info}}
+              "cue_on_frames": sum(cue_frames), "finish": {**finish, "applied": loop_edges(finish), "audio": audio_info},
+              **({"end_prompt": ep} if ep else {})}
     (root / "layout-ledger.json").write_text(json.dumps(ledger, indent=2))
     print(json.dumps({"frames": frames, "held": held, "cue_frames": sum(cue_frames), "insert_frames": len(insert_frames)}))
 
@@ -638,21 +652,40 @@ def check(a) -> None:
     wx, wy = rx + ox, ry + oy
     band = style["safe_rect"]
     layer_boxes = {k: v["ink_box"] for k, v in ledger["text_layers"].items() if v.get("ink_box")}
+    end_prompt = _end_prompt()
+    ep, ep_img = end_prompt.load(root)
+    bg8 = bg.astype(np.uint8)
+
+    def unprompted(f, ref):
+        """The frame with the end prompt's box (wizard-os#1266) put back to what the layout draws there: background,
+        and the reference picture where the box overlaps the window. Its own check is end_prompt.verify."""
+        if not ep or f < ep["start_frame"]:
+            return final[f]
+        x, y, w, h = ep["box"]
+        out = final[f].copy()
+        out[y:y + h, x:x + w] = bg8
+        if ref is not None:
+            x0, x1, y0, y1 = max(x, wx), min(x + w, wx + fw), max(y, wy), min(y + h, wy + fh)
+            if x0 < x1 and y0 < y1:
+                out[y0:y1, x0:x1] = ref[y0 - wy:y1 - wy, x0 - wx:x1 - wx]
+        return out
+
     rows = []
     for f in sample:
-        img = final[f].astype(np.int16)
         t = f / float(fps)
         r = inside(t)
+        ref = None if r else reference(f)
+        frame = unprompted(f, ref)
+        img = frame.astype(np.int16)
         row = {"frame": f, "t": round(t, 3), "insert": r["asset"] if r else None, "cue_on": bool(caps.state(t))}
         if not r:
-            ref = reference(f)
-            got = final[f][wy:wy + fh, wx:wx + fw]
+            got = frame[wy:wy + fh, wx:wx + fw]
             row["window_psnr_db"] = psnr(got, ref)
             shifted = {}
             for dx, dy in ((0, -8), (0, 8), (-8, 0), (8, 0)):
                 y0, x0 = wy + dy, wx + dx
                 if 0 <= y0 and y0 + fh <= 1920 and 0 <= x0 and x0 + fw <= 1080:
-                    shifted[f"{dx},{dy}"] = psnr(final[f][y0:y0 + fh, x0:x0 + fw], ref)
+                    shifted[f"{dx},{dy}"] = psnr(frame[y0:y0 + fh, x0:x0 + fw], ref)
             row["window_shifted_psnr_db"] = shifted
         else:
             bx, by, bw, bh = r["picture_box"]
@@ -700,13 +733,15 @@ def check(a) -> None:
     for k, f in enumerate(shots):
         sheet.paste(Image.fromarray(final[f]).resize((270, 480)), (270 * k, 0))
     sheet.save(root / "final-frame-sample.png")
+    ep_check = end_prompt.verify(root / "final.mp4", ep, ep_img, FFMPEG) if ep else None
     result = {"layout": "window", "frames": frames, "caption_cues": len(caps.chunks), "cue_on_frames": ledger["cue_on_frames"],
               "cue_off_frames": frames - ledger["cue_on_frames"], "samples": rows,
               "cue_ink_min_px": cue_ink_min(style), "band_empty_max_px": BAND_EMPTY_MAX,
               "window_matches_layout": window_ok, "crop_matches_ledger": window_ok, "caption_band_changes_with_cues": caption_ok,
               "text_layers_every_sampled_frame": layers_ok, "background_outside_layout": outside_ok, "inserts_in_box": inserts_ok,
               "loudness": loud, "loudness_on_target": loud_ok, "punched_frames": ledger["punched_frames"],
-              "pass": window_ok and caption_ok and layers_ok and outside_ok and inserts_ok and loud_ok,
+              **({"end_prompt": ep_check} if ep_check else {}),
+              "pass": window_ok and caption_ok and layers_ok and outside_ok and inserts_ok and loud_ok and (ep_check is None or ep_check["pass"]),
               "method": ("final.mp4 decoded by FFmpeg; the window region must match an independent FFmpeg lanczos scale of the "
                          "ledger's source frame (punch crop and grade applied by numpy) at PSNR>=25 dB and beat the same region "
                          "shifted 8 px each way; pixels outside the window, layer ink boxes, caption band and active insert box must "
