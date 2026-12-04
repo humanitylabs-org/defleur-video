@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.12.7")
+        self.assertEqual(caps["version"], "0.12.9")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2611,6 +2611,34 @@ print(json.dumps({"same": house_g is mcp_server.GUIDE and house_c is mcp_server.
             # audio keeps the edit's exact sample count through the finish
             with wave.open(str(out / "edited.wav")) as a, wave.open(str(out / "finished.wav")) as b:
                 self.assertEqual(a.getnframes(), b.getnframes())
+
+    def test_multi_cut_joins_punch_in_and_out_at_every_join(self):
+        """wizard-os#1262: a multi-cut Short joins up to 16 ranges; the window picture punches in at the first join, out at
+        the second, and so on, so every join is a visible cut. One join is as before (plain, then punched to the end)."""
+        import styles
+        import workflow
+        import style_render
+        self.assertEqual(styles.check_joins([float(k) for k in range(1, 16)]), [float(k) for k in range(1, 16)])
+        with self.assertRaisesRegex(styles.StyleError, "up to 15"):
+            styles.check_joins([float(k) for k in range(1, 17)])
+        self.assertEqual([style_render.punched_at(i, [48], 1.08) for i in (0, 47, 48, 95)], [False, False, True, True])
+        self.assertEqual([style_render.punched_at(i, [24, 48, 72], 1.08) for i in (0, 23, 24, 47, 48, 71, 72, 95)],
+                         [False, False, True, True, False, False, True, True])
+        self.assertFalse(style_render.punched_at(30, [24], 1.0))                   # no punch_in: never punched
+        spec = styles.validate_spec(json.loads(self.style_pack()["files"]["style.json"]))
+        house = json.loads((workflow.UPSTREAM_ROOT / workflow.DEFAULTS[0]).read_text())["caption"]
+        house["font_path"] = styles.resolve_font(house["font_match"], "house")
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            si = Path(temp) / "si.json"
+            si.write_text(json.dumps({"spec": spec, "caption_style": styles.caption_style(spec, house), "joins": [1.0, 2.0, 3.0]}))
+            out = Path(temp) / "render"
+            subprocess.run([workflow.HELPER_PYTHON, "-I", str(workflow.APP_ROOT / "style_render.py"), "test", str(si), str(out),
+                            "--caption-dir", str(workflow.helper("encode").parent)], check=True, timeout=600, capture_output=True)
+            result = json.loads((out / "test-result.json").read_text())
+            self.assertTrue(result["pass"], result)                                 # the check's own reference punches the same frames
+            ledger = json.loads((out / "layout-ledger.json").read_text())
+            self.assertEqual(ledger["join_source_frames"], [24, 48, 72])
+            self.assertEqual(ledger["punched_frames"], 48)                          # 1-2 s and 3-4 s of the 4 s edit
 
     def test_style_light_serif_captions_pass_the_caption_check(self):
         """A lowercase light serif (Playfair Display Italic, 48 px, one word per cue) passes: ink is counted, not averaged

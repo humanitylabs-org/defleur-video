@@ -1,3 +1,17 @@
+# Release: 0.12.9 (a Short joined from many ranges punches in and out at every join)
+
+For humanitylabs-org/wizard-os#1262 (a feature; Clips sends several joins only while its switch `multi-cut-shorts` is on).
+Clips can now render one Short from a saved section with several word cuts (a "debate preview": a hook, the other host's
+reaction, a few quick back-and-forths). DeFleur took at most 4 joins and kept the window picture punched in from the first
+join to the end, so the second and later joins showed no cut.
+
+- **Up to 15 joins.** `start_edit(joins=...)` (`styles.check_joins`) takes up to 15 increasing source seconds (16 ranges).
+- **Punch in and out.** The window renderer (`style_render.punched_at`) punches in after every odd join and back out after
+  every even one, and its live check's reference does the same. One join renders exactly as before (plain, then punched in
+  to the end); the reference test render is unchanged.
+- Test: `test_multi_cut_joins_punch_in_and_out_at_every_join` (15 joins accepted, 16 refused; a 4 s window render with joins
+  at 1, 2 and 3 s punches exactly the 48 frames of 1-2 s and 3-4 s and passes the live check).
+
 # Release: 0.12.7 (a speaker who talks with a still head is a live face, not a statue)
 
 For humanitylabs-org/wizard-os#1268 (a bug fix, on for everyone). Restyling trickster Shorts #2 and #3 failed: the face
