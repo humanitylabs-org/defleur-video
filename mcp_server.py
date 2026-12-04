@@ -935,6 +935,8 @@ def do_preview_framing(run: dict) -> dict:
                         "no_face_samples": s.get("missed_s") or [], "sample_step_s": s.get("sample_step_s"),
                         # wizard-os#1275: where the ignored still faces sat ({x, w, seen} in source px), for speaker_x
                         "still_spots": s.get("still_spots") or [], "framed_at_speaker_x": int(s.get("framed_at_speaker_x") or 0),
+                        # wizard-os#1336: where the faces this setup framed sat ({x, w, seen}), one per camera angle
+                        "face_spots": s.get("face_spots") or [],
                         # wizard-os#1336: the source spans of a setup whose kept segment was split at a camera cut
                         **({"source_spans": s["source_spans"]} if s.get("source_spans") else {}),
                         "evidence_image": dl(f"{s['setup']}-crop.png")} for s in cs["setups"]],

@@ -2969,6 +2969,10 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found),
         found = {0: [bust]}                                                  # a bust that looked live, nobody else
         self.assertEqual(face_audit.frame_at_places(found, {0: []}, [598, 1400], W), {})
         self.assertEqual(found[0], [])
+        near_pic = [1585.0, 200.0, 120.0, 170.0, 0.9]                        # a picture 245 px from Novaire's place
+        found = {0: []}
+        self.assertEqual(face_audit.frame_at_places(found, {0: [near_pic]}, [598, 1400], W), {})
+        self.assertEqual(found[0], [])                                       # is not him (James's camera, no face)
         both = {0: [james]}                                                  # faces at two places: the live one
         self.assertEqual(face_audit.frame_at_places(both, {0: [novaire]}, [598, 1400], W), {0: 0})
         self.assertEqual(face_audit.speaker_places(1250), [1250.0])
@@ -2980,7 +2984,7 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found),
             with self.assertRaises(workflow.Rejected):
                 workflow._framing({"speaker_x": bad}, 3)
         src = __import__("inspect").getsource(face_audit.main)
-        for must in ("frame_at_places(", "picture_cuts(", "camera_cuts", "source_spans", "output_time("):
+        for must in ("frame_at_places(", "picture_cuts(", "camera_cuts", "source_spans", "output_time(", "face_spots"):
             self.assertIn(must, src)
 
     def test_a_camera_cut_is_found_to_the_frame_and_movement_is_not_a_cut(self):

@@ -9,8 +9,13 @@ crossed a camera cut also got one crop between the two people.
 - **framing.speaker_x can be a list** of known places, one per camera angle (1-8 numbers, source px; one number works as
   before). Each sample frames the face at whichever known place has one (`face_audit.frame_at_places`): a live face
   first, then the one nearest its place, live or still (Novaire, calm behind his microphone, is taken for a picture by
-  the motion check). A face at no known place (the bust, a picture on the wall) is set aside; a sample with nobody at
-  any known place frames nobody. One place's crop is never used on the other angle.
+  the motion check), within 8% of the width (`SPEAKER_PLACE_NEAR`; a seated speaker's face centre moves ~50 px at
+  1080p, so a picture on the wall of the other camera is never "at" a place). A face at no known place (the bust, a
+  picture on the wall) is set aside; a sample with nobody at any known place frames nobody. One place's crop is never
+  used on the other angle.
+- **face_spots.** Every preview_framing setup also says where the faces it framed sat (`face_spots`, like
+  `still_spots`): a setup over a camera cut shows both people's places, so the caller can learn each angle's place
+  from the footage itself.
 - **Camera cuts.** With several places, where two samples of one kept segment frame different places, the cut between
   them is found to the frame (`face_audit.picture_cuts`: the one whole-picture change of at least 6 grey levels that is
   3x any other change in between; a person moving or camera noise is not a cut) and the segment is split there. Each
