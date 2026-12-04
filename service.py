@@ -32,7 +32,7 @@ import secrets
 from typing import cast
 from editing import DURATION_TOLERANCE_S, Rejected, break_hard_links, validate_options, validate_transcript, visual_filters, review_artifacts
 
-VERSION = "0.12.9"
+VERSION = "0.12.10"
 UPSTREAM = "30768288eb1308b18216a5df5eb4648fbce3e55b"
 MAX_UPLOAD = 8 * 1024 * 1024 * 1024
 MAX_PROJECTS = 8

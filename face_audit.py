@@ -25,6 +25,10 @@ only his mouth moving, was called "a face that never moves" in 88 of 90 samples,
 mean of the whole face box: median 1.0 on such footage against 0.01 for a frozen picture). The face region is compared
 as a STILL_CELLS x STILL_CELLS grid; when its most-changed cell changes by at least STILL_CELL_DIFF and by more than
 STILL_NOISE_K times the frame's own noise (the median cell change over the whole frame), the face moved.
+--framing speaker_x (wizard-os#1275): where the caller knows the speaker sits (an earlier render of the same footage):
+each sample frames the face nearest that place within SPEAKER_X_NEAR of the source width, even one the motion check
+called still, and sets every other face aside, so a bust elsewhere in the frame is never framed, even one whose camera
+noise made it look live; a sample with nobody at that place frames nobody. The audit says so (framed_at_speaker_x).
 
 --framing (optional) lets the operator pick, per kept segment, which detected face
 a two-person shot frames (largest|left|right|center) and force new setups at
@@ -52,6 +56,7 @@ STILL_PATCH_DIFF = 2.0  # mean grey-level difference (0-255) of the face region 
 STILL_CELLS = 4         # wizard-os#1268: the face region is also compared as this many cells across and down
 STILL_CELL_DIFF = 1.5   # ... and its most-changed cell changing this much (mean grey level) is movement (a mouth)
 STILL_NOISE_K = 3.0     # ... when that is also this many times the frame's own noise (median cell change)
+SPEAKER_X_NEAR = 0.12   # framing speaker_x: a face this close (share of the source width) is the speaker
 NOISE_GRID = (16, 9)    # cells the whole frame is split into to measure its noise
 
 
@@ -208,6 +213,37 @@ def still_faces(found: dict, greys: dict, times: dict, width: int) -> set:
     return out
 
 
+def frame_at_speaker(found: dict, ignored: dict, speaker_x, width: int) -> set:
+    """wizard-os#1275: framing speaker_x, where the caller knows the speaker sits (an earlier render of this footage).
+    In each sample, the face nearest speaker_x (within SPEAKER_X_NEAR of the width), live or still, is the one framed,
+    and every other face there is set aside with the still ones: motion alone can't tell a speaker who sits nearly
+    still behind a microphone from a bust or a picture once camera noise and codec flicker are as large as his movement
+    (a noisy bust can even look live), so the known place decides. A sample with no face near that place frames nobody
+    (it is reported as a sample without a face, for the caller to cover or refuse) rather than whatever looked live
+    elsewhere. found/ignored: frame -> rows, changed in place. Returns the frames the known place decided."""
+    placed = set()
+    if speaker_x is None:
+        return placed
+    x = float(speaker_x)
+    dist = lambda r: abs(r[0] + r[2] / 2 - x)
+    for f in found:
+        live, still = found[f], ignored.get(f) or []
+        near = [r for r in live + still if dist(r) <= SPEAKER_X_NEAR * width]
+        if not near:
+            if live:
+                found[f], ignored[f] = [], still + live
+                placed.add(f)
+            continue
+        pick = min(near, key=dist)
+        others = [r for r in live + still if r is not pick]
+        if pick in live and not [r for r in live if r is not pick]:
+            continue  # the motion check already framed him alone
+        found[f] = [pick]
+        ignored[f] = others
+        placed.add(f)
+    return placed
+
+
 def plan_crop(boxes, width, height, aspect, cap_frac):
     """Fixed crop [x,y,w,h] containing every face box plus margin and above the caption band."""
     full_h = min(height, width / aspect)
@@ -255,11 +291,12 @@ def main() -> None:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--canvas", default="1080x1920")
     ap.add_argument("--caption-top", type=int, required=True, help="caption safe_rect top on the output canvas")
-    ap.add_argument("--framing", type=Path, help="optional JSON {targets: {segment: largest|left|right|center}, new_setup_at: [segment]}")
+    ap.add_argument("--framing", type=Path, help="optional JSON {targets: {segment: largest|left|right|center}, new_setup_at: [segment], speaker_x: source px}")
     a = ap.parse_args()
     framing = json.loads(a.framing.read_text()) if a.framing else {}
     targets = {int(k): v for k, v in (framing.get("targets") or {}).items()}
     breaks = set(int(k) for k in framing.get("new_setup_at") or [])
+    speaker_x = framing.get("speaker_x")
     import cv2
     cw_out, ch_out = (int(v) for v in a.canvas.split("x"))
     aspect, cap_frac = cw_out / ch_out, a.caption_top / ch_out
@@ -297,6 +334,7 @@ def main() -> None:
     still = still_faces(found, greys, {f: f / float(fps) for f in found}, W)
     ignored = {f: [r for i, r in enumerate(found[f]) if (f, i) in still] for f in found}
     found = {f: [r for i, r in enumerate(found[f]) if (f, i) not in still] for f in found}
+    at_speaker = frame_at_speaker(found, ignored, speaker_x, W)
     def choose(k, faces):
         """The face this segment frames: the largest (default), or the operator's per-segment speaker choice."""
         mode = targets.get(k, "largest")
@@ -339,6 +377,8 @@ def main() -> None:
                 continue
             faces = face(k, f)
             row = {"segment": k, "target": targets.get(k, "largest"), "source_frame": f, "source_s": round(f / float(fps), 3), "faces": len(faces)}
+            if f in at_speaker:
+                row["framed_at_speaker_x"] = True
             if ignored.get(f):
                 row["still_faces_ignored"] = [[round(v, 1) for v in r[:4]] for r in ignored[f]]
             if faces:
@@ -355,7 +395,11 @@ def main() -> None:
             rows.append(row)
         detected = sum(1 for r in rows if r["faces"])
         stills = sum(1 for r in rows if r.get("still_faces_ignored"))
+        placed = sum(1 for r in rows if r.get("framed_at_speaker_x"))
         flags = []
+        if placed:
+            flags.append(f"{placed} of {len(rows)} samples framed the face at the known speaker place (x {float(speaker_x):.0f}) "
+                         f"instead of what the motion check alone would have framed (a still picture, or nothing)")
         if not detected:
             flags.append(f"no live face found: centered crop (a face that never moves, like a bust or statue, was seen in "
                          f"{stills} of {len(rows)} samples and ignored)" if stills else "no face found: centered crop")
@@ -403,9 +447,22 @@ def main() -> None:
         # wizard-os#1244: where no live face was found (turned away, only hands, half a face): the setup still passes on
         # its other samples, so the caller gets the places to cover with a picture ([segment, source seconds]).
         missed = [[r["segment"], r["source_s"]] for r in rows if not r["faces"]]
+        # wizard-os#1275: where the faces the motion check called still sat (a bust, or a speaker it misjudged), so the
+        # caller can ask again with speaker_x at a place it knows is the speaker
+        spots = []
+        for r in rows:
+            for x0, _, w0, _ in r.get("still_faces_ignored") or []:
+                cx = x0 + w0 / 2
+                near = next((c for c in spots if abs(c["xs"][0] - cx) <= SPEAKER_X_NEAR * W), None)
+                if near is None:
+                    spots.append({"xs": [cx], "ws": [w0]})
+                else:
+                    near["xs"].append(cx); near["ws"].append(w0)
+        still_spots = sorted(({"x": round(sorted(c["xs"])[len(c["xs"]) // 2], 1), "w": round(sorted(c["ws"])[len(c["ws"]) // 2], 1),
+                               "seen": len(c["xs"])} for c in spots), key=lambda c: -c["seen"])[:6]
         summary["setups"].append({"setup": f"setup-{sid}", "segments": members, "crop": crop, "zoom": zoom, "samples": len(rows),
-                                  "missed_s": missed, "sample_step_s": round(step, 3),
-                                  "detected": detected, "still_faces_ignored": stills, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
+                                  "missed_s": missed, "sample_step_s": round(step, 3), "still_spots": still_spots,
+                                  "detected": detected, "still_faces_ignored": stills, "framed_at_speaker_x": placed, "violations": bad, "near_crop_edge": edge, "into_caption_band": band,
                  "caption_band_overlap_px": {"median": round(sorted(depth)[len(depth) // 2]), "max": round(max(depth))} if depth else None,
                  "pass": passed, "flags": flags})
         summary["pass"] = summary["pass"] and passed

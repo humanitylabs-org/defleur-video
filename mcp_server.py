@@ -932,6 +932,8 @@ def do_preview_framing(run: dict) -> dict:
                         "still_faces_ignored": int(s.get("still_faces_ignored") or 0),
                         # wizard-os#1244: [kept segment, source seconds] of the samples with no live face in the crop
                         "no_face_samples": s.get("missed_s") or [], "sample_step_s": s.get("sample_step_s"),
+                        # wizard-os#1275: where the ignored still faces sat ({x, w, seen} in source px), for speaker_x
+                        "still_spots": s.get("still_spots") or [], "framed_at_speaker_x": int(s.get("framed_at_speaker_x") or 0),
                         "evidence_image": dl(f"{s['setup']}-crop.png")} for s in cs["setups"]],
             # wizard-os#1128: only faces that move count; a bust, statue or picture on the set is never framed.
             "live_faces_only": bool(cs.get("live_faces_only")),
@@ -1389,16 +1391,18 @@ def latest_proof(project_id: str, cut_run: str) -> dict:
 def check_framing(framing):
     if framing is None:
         return None
-    if not isinstance(framing, dict) or set(framing) - {"targets", "new_setup_at"}:
-        raise ToolError("framing must be {'targets': {'<kept segment index>': 'largest'|'left'|'right'|'center'}, 'new_setup_at': [index]}")
+    if not isinstance(framing, dict) or set(framing) - {"targets", "new_setup_at", "speaker_x"}:
+        raise ToolError("framing must be {'targets': {'<kept segment index>': 'largest'|'left'|'right'|'center'}, 'new_setup_at': [index], "
+                        "'speaker_x': source px}")
     return framing
 
 
 @mcp.tool(description=(
     "Optional, after apply_cuts: preview the fixed 9:16 crop of every camera setup with face-audit evidence images, and choose "
     "which person each kept segment frames in a two-person shot. framing (optional): {'targets': {'<kept segment index>': "
-    "'largest'|'left'|'right'|'center'}, 'new_setup_at': [kept segment index]}; segments are numbered from 0 in the kept "
-    "order (apply_cuts reports kept_segments). Each setup gets ONE fixed crop (no animated pans, per James' contract); a "
+    "'largest'|'left'|'right'|'center'}, 'new_setup_at': [kept segment index], 'speaker_x': source px}; segments are numbered from 0 in the kept "
+    "order (apply_cuts reports kept_segments). speaker_x (optional): where the speaker sits in the source frame (an earlier render's crop "
+    "centre); each sample frames the face nearest it, even one the motion check took for a still picture, and never a face elsewhere (a bust); a sample with nobody there frames nobody. Each setup gets ONE fixed crop (no animated pans, per James' contract); a "
     "change of target starts a new setup. Returns a run_id; call get_status until 'done', then look at each evidence_image."))
 def preview_framing(project_id: str, ctx: Context, framing: dict | None = None) -> dict:
     def go():
