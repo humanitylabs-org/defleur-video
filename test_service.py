@@ -2978,7 +2978,7 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found),
         import inspect
         import workflow
         server = (Path(__file__).resolve().parent / "mcp_server.py").read_text()  # needs the venv's mcp to import
-        self.assertIn('"caption_words"}', server)
+        self.assertRegex(server, r'"caption_words",\s*"end_prompt"\}')   # render_final's option set (end_prompt: wizard-os#1266)
         self.assertIn('body["caption_words"] = run["params"]["caption_words"]', server)
         self.assertIn("_referenced(ctx, value, words, mapped)", inspect.getsource(workflow._final_render))
         # the motion render burns the full capture's own timeline: it must carry the same caption words
