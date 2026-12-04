@@ -1268,8 +1268,8 @@ def import_file(path: str) -> dict:
     "DeFleur's editorial rules. IMPORTANT: draft the motion plan from the transcript too, show the owner the proposed cut list "
     "AND the motion plan in ONE question and get their approval (or changes) BEFORE calling apply_cuts. language is optional (e.g. 'en'); default is auto-detect. "
     "style / style_version (optional): an editing style from capabilities.styles; omit for James' house style. The project records it and "
-    "the result then carries that style's STYLE.md and rules. joins (optional, styles that punch in): source seconds where the excerpt "
-    "jumps to a later range. "
+    "the result then carries that style's STYLE.md and rules. joins (optional, styles that punch in): up to 15 increasing source seconds where "
+    "the excerpt jumps to a later range; the picture punches in at the first, out at the second, and so on. "
     "vocabulary (optional): names and terms the recogniser should expect, the show's list "
     "plus this project's, e.g. ['Novaire', 'Pukwudgies', 'Lenape']; used for every transcription of this project."))
 def start_edit(project_id: str, language: str | None = None, vocabulary: list[str] | None = None, style: str | None = None,

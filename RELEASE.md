@@ -1,4 +1,4 @@
-# Release: 0.12.8 (framing can name where the speaker sits: he is framed there, a bust never)
+# Release: 0.12.10 (framing can name where the speaker sits: he is framed there, a bust never)
 
 For humanitylabs-org/wizard-os#1275 (a bug fix, on for everyone). After 0.12.7 the trickster restyles #2 and #3 still
 cropped James out: the face check called him "a face that never moves" in 85 of 88 samples. On the TSR set he sits in a
@@ -15,7 +15,23 @@ near-black studio behind a large microphone that hides his mouth, his head nearl
   is never framed, even one whose noise made it look live; a sample with nobody at that place frames nobody and is
   reported in `no_face_samples`. The audit flags it, and each setup reports `framed_at_speaker_x` and `still_spots`
   (where the ignored still faces sat) so Clips can ask again at the place it knows.
+- James chose this on 4 Dec (decision A on wizard-os#1275): a seated speaker is framed at his known place; footage with
+  no known place is refused by Clips with a plain reason, never rendered without his face.
 - Tests: `test_speaker_x_frames_the_speaker_never_the_bust`, `test_a_flickering_bust_on_a_black_studio_stays_still`.
+
+# Release: 0.12.9 (a Short joined from many ranges punches in and out at every join)
+
+For humanitylabs-org/wizard-os#1262 (a feature; Clips sends several joins only while its switch `multi-cut-shorts` is on).
+Clips can now render one Short from a saved section with several word cuts (a "debate preview": a hook, the other host's
+reaction, a few quick back-and-forths). DeFleur took at most 4 joins and kept the window picture punched in from the first
+join to the end, so the second and later joins showed no cut.
+
+- **Up to 15 joins.** `start_edit(joins=...)` (`styles.check_joins`) takes up to 15 increasing source seconds (16 ranges).
+- **Punch in and out.** The window renderer (`style_render.punched_at`) punches in after every odd join and back out after
+  every even one, and its live check's reference does the same. One join renders exactly as before (plain, then punched in
+  to the end); the reference test render is unchanged.
+- Test: `test_multi_cut_joins_punch_in_and_out_at_every_join` (15 joins accepted, 16 refused; a 4 s window render with joins
+  at 1, 2 and 3 s punches exactly the 48 frames of 1-2 s and 3-4 s and passes the live check).
 
 # Release: 0.12.7 (a speaker who talks with a still head is a live face, not a statue)
 
