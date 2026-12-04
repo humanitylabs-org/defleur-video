@@ -2213,7 +2213,7 @@ print(json.dumps([cuts, mcp_server.keeps_from(cuts, 121.728), mcp_server.preview
         finally:
             del os.environ["BROWSER_URL"]
         self.assertEqual(status, 200)
-        self.assertEqual(caps["version"], "0.13.0")
+        self.assertEqual(caps["version"], "0.13.1")
         b = caps["workflow"]["motion"]["browser"]
         self.assertFalse(b["reachable"])
         self.assertIn("Browser app", b["fix"])
@@ -2940,13 +2940,91 @@ print(json.dumps({"still": sorted(still), "bust": sorted((f, 0) for f in found),
             with self.assertRaises(workflow.Rejected):
                 workflow._framing({"speaker_x": bad}, 3)
 
+    def test_speaker_places_frame_each_camera_angle_at_its_own_place(self):
+        """wizard-os#1336: the TSR cross-cut. James sits at x 598 on his camera, Novaire at x 1400 on his, with the
+        marble bust at the left of Novaire's camera. framing.speaker_x as a list frames, in every sample, the face at
+        whichever known place has one (Novaire though the motion check called him still); the bust and a picture at no
+        known place are set aside; a place from one angle never frames the other angle (James's place alone framed
+        nobody on Novaire's camera: the refusal on trickster #3)."""
+        import face_audit
+        import workflow
+        W = 1920
+        bust, novaire = [240.0, 300.0, 120.0, 160.0, 0.9], [1330.0, 250.0, 140.0, 180.0, 0.9]
+        james, picture = [528.0, 240.0, 150.0, 190.0, 0.9], [1650.0, 200.0, 120.0, 170.0, 0.9]
+
+        def run(places):
+            found = {0: [], 12: [], 24: [james], 36: [james]}               # James is live; Novaire calm
+            ignored = {0: [bust, novaire], 12: [bust, novaire], 24: [picture], 36: [picture]}
+            at = face_audit.frame_at_places(found, ignored, places, W)
+            return found, ignored, at
+
+        found, ignored, at = run([598, 1400])
+        self.assertEqual(at, {0: 1, 12: 1, 24: 0, 36: 0})                   # which place framed each sample
+        self.assertEqual((found[0], found[12], found[24]), ([novaire], [novaire], [james]))
+        self.assertEqual(ignored[0], [bust])                                 # the bust is never framed
+        self.assertEqual(ignored[24], [picture])                             # nor a picture at no known place
+        found, ignored, at = run([598])                                      # James's place alone (trickster #3)
+        self.assertEqual((found[0], found[12]), ([], []))
+        self.assertEqual(at, {24: 0, 36: 0})
+        found = {0: [bust]}                                                  # a bust that looked live, nobody else
+        self.assertEqual(face_audit.frame_at_places(found, {0: []}, [598, 1400], W), {})
+        self.assertEqual(found[0], [])
+        both = {0: [james]}                                                  # faces at two places: the live one
+        self.assertEqual(face_audit.frame_at_places(both, {0: [novaire]}, [598, 1400], W), {0: 0})
+        self.assertEqual(face_audit.speaker_places(1250), [1250.0])
+        self.assertEqual(face_audit.speaker_places([598, 1400.5]), [598.0, 1400.5])
+        self.assertEqual(face_audit.speaker_places(None), [])
+        workflow._framing({"speaker_x": [598, 1400]}, 3)
+        workflow._framing({"speaker_x": 1234.5}, 3)
+        for bad in ([], [598, "x"], [True], [1] * 9, [30000]):
+            with self.assertRaises(workflow.Rejected):
+                workflow._framing({"speaker_x": bad}, 3)
+        src = __import__("inspect").getsource(face_audit.main)
+        for must in ("frame_at_places(", "picture_cuts(", "camera_cuts", "source_spans", "output_time("):
+            self.assertIn(must, src)
+
+    def test_a_camera_cut_is_found_to_the_frame_and_movement_is_not_a_cut(self):
+        """wizard-os#1336: between two samples framed at different known places, the camera cut is the one frame where
+        the whole picture changes; a person moving or camera noise is never taken for a cut. output_time maps the cut's
+        source frame to the output frame that first shows it (the edit map's per-frame source indices)."""
+        import face_audit
+        code = r"""
+import json, subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import face_audit
+d = Path(tempfile.mkdtemp())
+src = d / "cut.mp4"
+# 24 frames of one dark set with a moving box (a person), then a different set from frame 17 on, with camera noise
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=320x180:r=24:d=1",
+                "-f", "lavfi", "-i", "color=c=0x806040:s=320x180:r=24:d=1", "-filter_complex",
+                "[0:v]drawbox=x='20+t*60':y=40:w=60:h=80:color=0x909090:t=fill[a];"
+                "[a][1:v]overlay=enable='gte(n,17)',noise=alls=6:allf=t,format=yuv420p[v]",
+                "-map", "[v]", "-c:v", "libx264", "-bf", "0", "-f", "mov", str(src)], check=True)
+cuts = face_audit.picture_cuts(src, [(2, 22), (2, 14)], 320, 180)
+edit = {"source_frame_indices": list(range(100, 124))}
+seg = {"start_s": 100 / 24, "end_s": 124 / 24, "output_start": 0.0, "output_end": 1.0}
+print(json.dumps({"cut": cuts[(2, 22)], "moving": cuts[(2, 14)], "out": face_audit.output_time(edit, seg, 112, 24),
+                  "linear": face_audit.output_time({}, seg, 112, 24)}))
+"""
+        py = "/opt/venv/bin/python" if Path("/opt/venv/bin/python").exists() else sys.executable
+        out = subprocess.run([py, "-I", "-c", code, str(Path(face_audit.__file__).resolve().parent)], capture_output=True, text=True)
+        if out.returncode and "No module named" in out.stderr:
+            self.skipTest("numpy/OpenCV not installed in this Python")
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(r["cut"], 17)
+        self.assertIsNone(r["moving"])
+        self.assertAlmostEqual(r["out"], 0.5)
+        self.assertAlmostEqual(r["linear"], 0.5)
+
     def test_face_audit_drops_still_faces_and_gives_a_faceless_segment_its_own_failing_setup(self):
         import inspect
         import face_audit
         src = inspect.getsource(face_audit.main)
         for must in ("still_faces(found, greys", "still_faces_ignored", "no live face found", "no face found: centered crop",
                      '"live_faces_only": True',
-                     "bool(seg_boxes[k]) != bool(seg_boxes[current[-1]])"):
+                     "bool(seg_boxes[u]) != bool(seg_boxes[current[-1]])"):
             self.assertIn(must, src)
 
     def test_caption_words_fix_a_misheard_run_and_keep_the_edited_timing(self):

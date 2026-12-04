@@ -1,3 +1,30 @@
+# Release: 0.13.1 (framing knows one speaker place per camera angle and cuts the crop at the camera cut)
+
+For humanitylabs-org/wizard-os#1336 (a bug fix, on for everyone). TSR footage is a two-camera cross-cut: James sits at
+about x 598 on his camera, Novaire at about x 1400 on his, with the marble bust at the left of Novaire's camera. 0.12.10
+took ONE known speaker place, so the place Clips knew from trickster #4 (James's, x 598) framed nobody on trickster #3,
+which is mostly Novaire's camera, and the Short was refused ("he is not there in that stretch"). A kept segment that
+crossed a camera cut also got one crop between the two people.
+
+- **framing.speaker_x can be a list** of known places, one per camera angle (1-8 numbers, source px; one number works as
+  before). Each sample frames the face at whichever known place has one (`face_audit.frame_at_places`): a live face
+  first, then the one nearest its place, live or still (Novaire, calm behind his microphone, is taken for a picture by
+  the motion check). A face at no known place (the bust, a picture on the wall) is set aside; a sample with nobody at
+  any known place frames nobody. One place's crop is never used on the other angle.
+- **Camera cuts.** With several places, where two samples of one kept segment frame different places, the cut between
+  them is found to the frame (`face_audit.picture_cuts`: the one whole-picture change of at least 6 grey levels that is
+  3x any other change in between; a person moving or camera noise is not a cut) and the segment is split there. Each
+  part gets its own fixed crop (crop-ledger ranges per part, output times frame-exact from the edit map,
+  `face_audit.output_time`). preview_framing setups of a split segment carry `source_spans`; the audit lists
+  `speaker_places` and `camera_cuts`.
+- Without speaker_x, or with one number, nothing changes (the still-face rule stays 0.12.7's).
+- Measured on a TSR-like cross-cut made from a real interview (angle A: talking speaker at x 598, a picture of a face at
+  x 1645; angle B: calm speaker behind a mic at x 1415, bust at x 289; cuts inside kept segments): 0.13.0 with x 598
+  framed nobody on angle B (3 of 4 setups failed); 0.13.1 with [598, 1400] found all 4 cuts at the exact frame and
+  framed every angle at its own place, every setup passing, the bust and the picture never framed.
+- Tests: `test_speaker_places_frame_each_camera_angle_at_its_own_place`,
+  `test_a_camera_cut_is_found_to_the_frame_and_movement_is_not_a_cut`.
+
 # Release: 0.13.0 (a Short can end with "Full discussion ↓" pointing at its full clip)
 
 For humanitylabs-org/wizard-os#1266 (a feature; Clips asks for it only while its switch `end-prompt` is on). A Short
