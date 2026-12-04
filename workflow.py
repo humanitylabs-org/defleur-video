@@ -21,6 +21,7 @@ import wave
 from editing import (copy_plain, DURATION_TOLERANCE_S, Rejected, apply_caption_spellings, parse_caption_spellings, parse_vocabulary,
                      parse_caption_words, map_caption_words, reconcile_caption_words,
                      vocabulary_prompt)
+import end_prompt
 import motion
 import styles
 import transcriber
@@ -521,8 +522,14 @@ def validate(stage, value, metadata, lookup):
             raise Rejected("motion-capture mode must be smoke or proof (full capture runs inside final-render)")
     elif stage == "final-render":
         _obj(value, {"assemble_job", "crop_job", "edited_asr_job"}, {"preset_job", "proof_job", "style", "caption_spellings",
-                                                                       "caption_words"})
+                                                                       "caption_words", "end_prompt"})
         _render_refs(value, lookup)
+        if "end_prompt" in value:
+            try:
+                if end_prompt.parse(value["end_prompt"]) != value["end_prompt"]:
+                    raise ValueError("end_prompt must be {'text': ...} as render_final passes it")
+            except ValueError as e:
+                raise Rejected(str(e)) from None
         parse_caption_spellings(value.get("caption_spellings"))
         parse_caption_words(value.get("caption_words"))
         if "style" in value:
@@ -1345,6 +1352,11 @@ def _final_render(ctx, value, source, metadata):
     ctx.used["caption_layer"] = HELPERS["caption_layer"][1]
     try:
         lap("setup")
+        if value.get("end_prompt"):  # wizard-os#1266: drawn on the picture frames; encode.py burns captions on top
+            ctx.progress("end-prompt")
+            ctx.app("end_prompt.py", ["stamp", root, "--text", value["end_prompt"]["text"]], timeout=900, cpu=1800,
+                    as_limit=2 * 1024**3, nofile=64, file_limit=64 * 1024**2, threads="1")
+            lap("end_prompt")
         ctx.progress("captions-encode")
         ctx.run("encode", [root], flags=("-s", "-E"), **big)
         lap("encode_py_captions_and_x264")
@@ -1405,6 +1417,9 @@ def _final_render(ctx, value, source, metadata):
     lap("summary")
     style_info = {"style": {"id": chosen["id"], "version": chosen["version"], "sha256": chosen["sha256"], "layout": "crop",
                             "slots": chosen.get("slots") or {}}} if chosen else {}
+    ep = live.get("end_prompt")
+    if ep:
+        style_info["end_prompt"] = ep
     return {**style_info, "phase_seconds": phases,"assemble_job": value["assemble_job"], "crop_job": value["crop_job"], "width": verified["width"], "height": verified["height"],
             "frames": verified["frames"], "fps": verified["fps"], "duration_s": round(verified["audio_duration"], 3),
             "final_sha256": verified["sha256"], "final_bytes": (root / "final.mp4").stat().st_size,
@@ -1415,7 +1430,8 @@ def _final_render(ctx, value, source, metadata):
             "crop": {"setups": face["setups"], "face_pass": face["pass"], "flags": face["flags"]},
             "checks": {"full_decode": integrity["full_decode_pass"], "caption_bounds_and_band": integrity["caption_bounds_pass"],
                        "crop_matches_ledger": live["crop_matches_ledger"], "picture_map_verified": integrity["picture_map_verified"],
-                       "min_source_region_correlation": min(r["correlation"] for r in regions)},
+                       "min_source_region_correlation": min(r["correlation"] for r in regions),
+                       **({"end_prompt_shown": ep["pass"]} if ep else {})},
             "motion_layer": "none: no motion composition submitted; live footage only" if not use_motion else {
                 **motion_info, "capture_checks": cap_checks,
                 "no_motion_outside_planned_windows": live["no_motion_outside_planned_windows"],
@@ -1449,7 +1465,8 @@ def _window_render(ctx, value, source, chosen, house_style, mapped, words, edit_
     ctx.write("visual-plan.json", plan)
     ctx.write("style-input.json", {"id": chosen["id"], "version": chosen["version"], "sha256": chosen["sha256"], "spec": spec,
                                    "slots": chosen.get("slots") or {}, "joins": chosen.get("joins") or [],
-                                   "assets": str(assets) if assets else None})
+                                   "assets": str(assets) if assets else None,
+                                   **({"end_prompt": value["end_prompt"]} if value.get("end_prompt") else {})})
     helper("caption_layer")
     ctx.used["caption_layer"] = HELPERS["caption_layer"][1]
     caption_dir = helper("encode").parent
@@ -1506,7 +1523,8 @@ def _window_render(ctx, value, source, chosen, house_style, mapped, words, edit_
     face = json.loads((root / "face-audit.json").read_text())
     lap("summary")
     inserts = plan.get("inserts", [])
-    return {"phase_seconds": phases, "assemble_job": value["assemble_job"], "crop_job": value["crop_job"], "width": verified["width"],
+    ep = live.get("end_prompt")
+    return {**({"end_prompt": ep} if ep else {}), "phase_seconds": phases, "assemble_job": value["assemble_job"], "crop_job": value["crop_job"], "width": verified["width"],
             "height": verified["height"], "frames": verified["frames"], "fps": verified["fps"], "duration_s": round(verified["audio_duration"], 3),
             "final_sha256": verified["sha256"], "final_bytes": (root / "final.mp4").stat().st_size,
             "captions": {"cues": live.get("caption_cues"), "words": len(words), "frames_with_cue": live["cue_on_frames"],
@@ -1516,7 +1534,8 @@ def _window_render(ctx, value, source, chosen, house_style, mapped, words, edit_
                        "crop_matches_ledger": live["window_matches_layout"], "picture_map_verified": integrity["picture_map_verified"],
                        "text_layers_every_frame": live["text_layers_every_sampled_frame"], "inserts_in_box": live["inserts_in_box"],
                        "background_outside_layout": live["background_outside_layout"], "loudness_on_target": live["loudness_on_target"],
-                       "min_source_region_correlation": min(r["correlation"] for r in regions)},
+                       "min_source_region_correlation": min(r["correlation"] for r in regions),
+                       **({"end_prompt_shown": ep["pass"]} if ep else {})},
             "style": {"id": chosen["id"], "version": chosen["version"], "sha256": chosen["sha256"], "layout": "window",
                       "slots": ledger["slots"], "text_layers": ledger["text_layers"], "punched_frames": ledger["punched_frames"],
                       "joins": chosen.get("joins") or [], "loudness": live["loudness"], "finish": ledger["finish"]},

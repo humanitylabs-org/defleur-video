@@ -139,15 +139,18 @@ def check(a) -> None:
     src_idx = sorted({edit["source_frame_indices"][f] for f in sample})
     full = dict(zip(src_idx, decode_frames(a.source, src_idx, "", W, H, src_input(a.source))))
     band = lambda img: img[top:bottom, left:right].astype(np.int16)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import end_prompt  # wizard-os#1266: the prompt's box is left out of the picture check and checked on its own
+    ep, ep_img = end_prompt.load(root)
     rows = []
     for f in sample:
         x, y, w, h = crop_at(ledger, f / float(fps))
         frame = Image.fromarray(full[edit["source_frame_indices"][f]])
-        fin = final[f]
         def ref(dx):  # independent PIL crop+Lanczos of the decoded source frame
             xx = min(max(0, x + dx), W - w)
             return np.asarray(frame.crop((xx, y, xx + w, y + h)).resize((cw, ch), Image.LANCZOS))
         exp = ref(0)
+        fin = end_prompt.mask(final[f], exp, ep, f)
         shifts = {d: psnr(fin[:top - 20], ref(d)[:top - 20]) for d in (-max(8, w // 8), -4, 4, max(8, w // 8)) if 0 <= x + d <= W - w}
         rows.append({"frame": f, "source_frame": edit["source_frame_indices"][f], "cue_on": states[f], "crop": [x, y, w, h],
                      "psnr_outside_band_db": psnr(fin[:top - 20], exp[:top - 20]),
@@ -162,9 +165,11 @@ def check(a) -> None:
     sheet = Image.fromarray(final[shown[len(shown) // 2]]).resize((cw // 4, ch // 4))
     sheet.save(root / "final-frame-sample.png")
     cues = len(style_chunks(timeline["words"], style))
+    ep_check = end_prompt.verify(root / "final.mp4", ep, ep_img) if ep else None
     result = {"frames": frames, "caption_cues": cues, "cue_on_frames": len(on), "cue_off_frames": len(off), "samples": rows,
               "crop_matches_ledger": crop_ok, "caption_band_changes_with_cues": caption_ok,
-              "cue_off_band_checked": bool(off_d), "pass": crop_ok and caption_ok,
+              "cue_off_band_checked": bool(off_d), "pass": crop_ok and caption_ok and (ep_check is None or ep_check["pass"]),
+              **({"end_prompt": ep_check} if ep_check else {}),
               "method": "final.mp4 decoded by FFmpeg vs an independent PIL crop+Lanczos of the ledger's decoded source frame; the "
                         "ledger crop must score PSNR>=25 dB outside the caption band and beat crops shifted by +-4 px and +-w/8; "
                         "cue state from James' caption_layer.py; band diff >=4 with a cue and < half that without."}
