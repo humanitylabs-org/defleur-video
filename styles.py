@@ -682,12 +682,15 @@ def check_slots(spec: dict, slots) -> dict:
     return out
 
 
+MAX_JOINS = 15  # wizard-os#1262: a multi-cut Short joins up to 16 kept ranges (was 4)
+
+
 def check_joins(joins, duration: float | None = None) -> list[float]:
     if joins in (None, []):
         return []
-    if not isinstance(joins, list) or len(joins) > 4 or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in joins) \
+    if not isinstance(joins, list) or len(joins) > MAX_JOINS or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in joins) \
             or joins != sorted(joins) or (duration is not None and joins[-1] >= duration):
-        raise StyleError("joins must be up to 4 increasing source seconds where the excerpt jumps to a later range")
+        raise StyleError(f"joins must be up to {MAX_JOINS} increasing source seconds where the excerpt jumps to a later range")
     return [round(float(t), 3) for t in joins]
 
 

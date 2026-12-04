@@ -379,6 +379,12 @@ def measure_loudness(path: Path) -> dict:
 
 # ---------- render ----------
 
+def punched_at(src_index: int, joins: list[int], punch: float) -> bool:
+    """A joined range is punched in after every odd join and back out after every even one (wizard-os#1262), so every
+    join of a multi-cut Short shows as a cut. One join (the first range plain, the second punched) is as before."""
+    return punch > 1.0 and sum(src_index >= j for j in joins) % 2 == 1
+
+
 class Layout:
     def __init__(self, spec: dict, plan: dict, assets: Path | None, slots: dict, joins_frames: list[int], src_size, fps: Fraction):
         from PIL import Image
@@ -413,7 +419,7 @@ class Layout:
         self.fit = contain(self.src_w, self.src_h, w, h)
 
     def punched(self, src_index: int) -> bool:
-        return self.punch > 1.0 and any(src_index >= j for j in self.joins)
+        return punched_at(src_index, self.joins, self.punch)
 
     def live(self, frame_rgb, src_index: int):
         """The window tile for one source frame (numpy RGB array)."""
@@ -605,7 +611,7 @@ def check(a) -> None:
     on = [f for f in live_f if caps.state(f / float(fps))]
     off = [f for f in live_f if not caps.state(f / float(fps))]
     pick = lambda xs, n: [xs[round(i * (len(xs) - 1) / max(1, n - 1))] for i in range(min(n, len(xs)))] if xs else []
-    punch_f = [f for f in live_f if ledger["punch_in"] > 1 and any(edit["source_frame_indices"][f] >= j for j in ledger["join_source_frames"])]
+    punch_f = [f for f in live_f if punched_at(edit["source_frame_indices"][f], ledger["join_source_frames"], ledger["punch_in"])]
     sample = sorted(set(pick(on, 6) + pick(off, 4) + pick(in_full, 4) + pick(punch_f, 3)))
     final = dict(zip(sample, decode_frames(root / "final.mp4", sample, 1080, 1920)))
     src_idx = sorted({edit["source_frame_indices"][f] for f in sample})
@@ -615,7 +621,7 @@ def check(a) -> None:
     def reference(f):
         """Independent of the renderer: FFmpeg scale (lanczos) of the decoded source frame, punch crop by numpy slicing."""
         img = full[edit["source_frame_indices"][f]]
-        if ledger["punch_in"] > 1 and any(edit["source_frame_indices"][f] >= j for j in ledger["join_source_frames"]):
+        if punched_at(edit["source_frame_indices"][f], ledger["join_source_frames"], ledger["punch_in"]):
             cx, cy, cw, ch = punch_box(W, H, ledger["punch_in"])
             img = img[cy:cy + ch, cx:cx + cw]
         p = subprocess.run([FFMPEG, "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{img.shape[1]}x{img.shape[0]}", "-i", "pipe:0",
@@ -750,7 +756,8 @@ def test(a) -> None:
     (out / "visual-plan.json").write_text(json.dumps(plan))
     slots = {name: (rule.get("sample") or {"title": "Reference Title Here", "tagline": "Checked before use."}.get(name, "Reference"))
              for name, rule in spec.get("slots", {}).items()}
-    style_input = {"spec": spec, "slots": slots, "joins": [2.0] if spec.get("joins") else [], "assets": str(assets) if plan["inserts"] else None}
+    joins = si.get("joins", [2.0]) if spec.get("joins") else []  # wizard-os#1262: a test may ask for several joins
+    style_input = {"spec": spec, "slots": slots, "joins": joins, "assets": str(assets) if plan["inserts"] else None}
     (out / "style-input.json").write_text(json.dumps(style_input))
     ns = argparse.Namespace(source=src, edit_map=out / "edit-map.json", project=out, style_input=out / "style-input.json", caption_dir=a.caption_dir)
     render(ns)
