@@ -1,3 +1,21 @@
+# Release: 0.13.2 (a face a few px into the caption band no longer fails its setup)
+
+For humanitylabs-org/wizard-os#1343 (a bug fix, on for everyone). Trickster #3's restyle was refused because DeFleur
+failed the x 1401 setup (32.7 s) for one reason: in 1 of 72 samples the face box plus its 15% margin reached 6 px into
+the caption band at crop zoom 0.92. The crop was planned with the MEDIAN face's margin and each sample checked with its
+OWN margin, so when he leaned in (a taller face box) the plan had left no room for it.
+
+- **Planned as checked.** When the first crop leaves some face's own margin under the captions, `face_audit.plan_crop`
+  plans again with each face box's own margin (moving the zoom and offset). A setup whose first crop already cleared
+  every face keeps exactly that crop.
+- **A few px in a handful of samples is accepted.** When no fixed crop clears every sample, the crop that keeps every
+  face inside and leaves the least under the captions is used, and the setup passes when at most 10% of its sampled
+  faces (at least one) reach at most 24 px of the 1920 px output into the band (`BAND_SLACK_SHARE`, `BAND_SLACK_PX`),
+  with a flag that says so (`caption_band_overlap_accepted`). A face that sits low in most samples still fails.
+- **Why a setup fails.** preview_framing setups now carry `near_crop_edge`, `into_caption_band`,
+  `caption_band_overlap_px` and `caption_band_overlap_accepted`, so Clips can name the real reason instead of "no face".
+  face-audit.json's per-setup `into_caption_band` held the caption line's pixel row instead of the count: fixed.
+
 # Release: 0.13.1 (framing knows one speaker place per camera angle and cuts the crop at the camera cut)
 
 For humanitylabs-org/wizard-os#1336 (a bug fix, on for everyone). TSR footage is a two-camera cross-cut: James sits at
